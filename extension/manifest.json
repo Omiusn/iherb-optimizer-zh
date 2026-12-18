@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "iHerb 智能拆单助手（拆单 + 优惠码优化）",
+  "version": "2.7.0",
+  "minimum_chrome_version": "111",
+  "description": "内置 iHerb 活动页 + beeherb.ru 全量优惠码（约 60 个，默认全部实测，静默更新、不弹窗；点「重新优化」强制重抓最新候选码）；中国区免邮按券前小计≥288（另含 CGN/DRB 普通商品满¥140 品牌活动免邮）；金额按行级取整精确建模；Rust→WASM 优化核心（不可用时自动回退等价 JS）：约 17 个独立商品内带约束全局精确 DP，大购物车多起点模拟退火 + 精确受限码分配，联合优化多单拆分与每单优惠码。",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "iHerb 智能拆单助手",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": ["storage", "activeTab", "scripting"],
+  "host_permissions": [
+    "https://*.iherb.com/*",
+    "https://beeherb.ru/*",
+    "https://www.beeherb.ru/*",
+    "https://*.beeherb.ru/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.iherb.com/cart*",
+        "https://checkout.iherb.com/*",
+        "https://checkout2.iherb.com/*"
+      ],
+      "js": ["bundled_codes.js", "content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://*.iherb.com/cart*",
+        "https://checkout.iherb.com/*",
+        "https://checkout2.iherb.com/*"
+      ],
+      "js": ["inject-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}

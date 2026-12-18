@@ -1,0 +1,19 @@
+# dependencies / build outputs
+node_modules/
+dist/
+*.zip
+
+# Rust build artifacts
+optimizer-core/target/
+target/
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# local scratch
+_tools/
+_*.js
+tmp_*.js
