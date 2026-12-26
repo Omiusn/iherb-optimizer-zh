@@ -69,6 +69,13 @@ function base64ToBytes(str) {
 }
 
 let wasmExportsPromise = null;
+// 纯 Promise 串行队列：保护 WASM 全局 RESULT_PTR/RESULT_LEN 缓冲，避免并发请求互相覆盖（不依赖 chrome.storage，兼容后台沙箱测试）
+let wasmSolveQueue = Promise.resolve();
+function enqueueWasmSolve(task) {
+  const run = wasmSolveQueue.then(task, task);
+  wasmSolveQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
 
 async function loadWasmExports() {
   if (!wasmExportsPromise) {
@@ -124,7 +131,7 @@ async function optimizeWithWasm(binaryB64) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === 'optimizeModel' && typeof msg.binary === 'string') {
-    optimizeWithWasm(msg.binary).then(
+    enqueueWasmSolve(() => optimizeWithWasm(msg.binary)).then(
       (binary) => sendResponse({ ok: true, binary }),
       (err) => sendResponse({ ok: false, error: String((err && err.message) || err) }),
     );

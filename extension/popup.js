@@ -5,6 +5,9 @@
   const overlayBtn = $('overlay-btn');
   const previewBtn = $('preview-btn');
   const diagnoseBtn = $('diagnose-btn');
+  const scopeSelect = $('scope-select');
+  const smartBtn = $('smart-btn');
+  const forceBtn = $('force-btn');
   const statusEl = $('status');
   const previewEl = $('preview');
 
@@ -127,6 +130,19 @@
       overlayBtn.disabled = false;
     }
   });
+
+
+  async function triggerManualOptimize(forceProbe) {
+    const scope = scopeSelect && scopeSelect.value === 'all' ? 'all' : 'cn';
+    const label = scope === 'all' ? '全区全部' : '中国区相关';
+    setStatus('正在向页面发送手动实测指令…');
+    const tab = await getActiveTab();
+    const res = await sendToTab(tab.id, { type: 'optimize-with-scope', scope, forceProbe: !!forceProbe });
+    if (!res || !res.ok) throw new Error((res && res.error) || '指令发送失败');
+    setStatus(`已启动${forceProbe ? '强制重测' : '智能匹配'}（${label}）。请到面板查看进度或取消实测；页面内已自动执行并恢复原优惠码。`, 'ok');
+  }
+  if (smartBtn) smartBtn.addEventListener('click', () => { triggerManualOptimize(false).catch((e) => setStatus(String(e.message || e), 'error')); });
+  if (forceBtn) forceBtn.addEventListener('click', () => { triggerManualOptimize(true).catch((e) => setStatus(String(e.message || e), 'error')); });
 
   previewBtn.addEventListener('click', async () => {
     setStatus('正在抓取购物车…');

@@ -762,7 +762,17 @@
       initialCart: null,
       fxRates: {},
       catalogSources: { offers: 0, beeherb: 0, bundled: false },
-      testAllCodes: true,
+      testAllCodes: false,
+      scope: 'cn',
+      cacheTtlMin: 45,
+      abortController: null,
+      cancelRequested: false,
+      cacheInfo: null,
+      dirty: false,
+      notice: '',
+      partial: false,
+      canceledNote: '',
+      solverSource: '',
       fullCatalogCount: 0,
       skippedCodes: [],
       runId: 0,
@@ -1054,6 +1064,11 @@
     if ((state.applying && state.applying.status === 'pending') || state.restoring) return;
     const opt = state.optimizer;
     if (opt.status === 'running') return;
+    if (opt.dirty) {
+      state.applying = { cartIdx: orderIdx, status: 'error', error: '购物车商品或价格已变化，当前方案已过期标灰不可应用，请先重新匹配。' };
+      renderUI();
+      return;
+    }
     const model = opt.model;
     const order = opt.plan && opt.plan.orders && opt.plan.orders[orderIdx];
     if (!model || !order) return;
@@ -1093,7 +1108,15 @@
         }
       }
       if (cartChanged) {
-        throw new Error('购物车内容在优化后发生了变化，请点「重新优化」后再应用此拆分。');
+        opt.dirty = true;
+        renderUI();
+        throw new Error('购物车内容在优化后发生了变化，请重新匹配后再应用此拆分。');
+      }
+      // 价格/小计指纹二次核验（券类型50折扣不影响指纹，因此用户原券不影响校验，价格变动一定会拦截）
+      if (opt.baseline && cmCartFingerprint(curResp.cart.lineItems) !== cmCartFingerprint(opt.baseline.lineItems)) {
+        opt.dirty = true;
+        renderUI();
+        throw new Error('购物车商品价格或小计已变化（与实测基线不一致），请重新匹配后再应用。');
       }
 
       const originalItems = model.items.map((it) => ({ ...it }));
@@ -1242,7 +1265,7 @@
   // ======================================================================
   // 刷新 / 扫描
   // ======================================================================
-  function refreshCart(force, forceCatalog) {
+  async function refreshCart(force, forceCatalog) {
     const ctx = detectPageContext();
     state.pageCtx = ctx;
     if (ctx.currencyCode) state.currencyCode = ctx.currencyCode;
@@ -1254,19 +1277,19 @@
     };
     const items = scrapeItems(effectiveCtx);
     const sig = items.map((i) => `${i.id}:${i.name}:${i.qty}:${i.lineTotal}:${i.hasPrice}`).join('|');
-    if (!force && sig === state.lastScrapeSig) return;
+    if (!force && sig === state.lastScrapeSig && state.optimizer.status !== 'idle') return true;
+    const prevSig = state.lastScrapeSig;
     state.lastScrapeSig = sig;
     state.items = items;
+    const opt = state.optimizer;
     renderUI();
+
     if (items.length === 0) {
-      if (state.optimizer.status === 'running') {
-        // 探测/计算进行中购物车变空：不打断恢复流程，等当前运行结束后排队重跑
-        state.optimizer.pendingRerun = true;
-        state.optimizer.pendingForceCatalog = !!forceCatalog;
-        scheduleEmptyRetry();
-        return;
+      if (opt.status === 'running') {
+        // 实测中不自动重跑；观察器只记录，不触发队列
+        opt.dirty = true;
+        return false;
       }
-      const opt = state.optimizer;
       opt.status = 'idle';
       opt.error = null;
       opt.progress = { done: 0, total: 0, code: '' };
@@ -1277,13 +1300,25 @@
       opt.model = null;
       opt.single = null;
       opt.testedSig = '';
+      opt.dirty = false;
       renderUI();
-      scheduleEmptyRetry();
-      return;
+      return false;
     }
-    state.emptyRetries = 0;
-    runOptimizer(false, !!forceCatalog);
+
+    if (opt.status === 'running') {
+      // 购物车变化不打断正在进行的实测，完成/取消后按指纹标灰旧方案
+      opt.dirty = true;
+      return true;
+    }
+
+    // 手动或页面刷新 / 面板打开：只尝试未过期缓存离线回放，绝不自动逐个试码
+    const cartChanged = force || prevSig !== sig || !opt.baseline;
+    if (cartChanged || !opt.cacheInfo || opt.status === 'idle') {
+      await tryOfflineCacheReplay(cartChanged);
+    }
+    return true;
   }
+
 
   // ======================================================================
   // 优惠码抓取 / 实测 / 拆单 + 优惠码联合优化
@@ -1650,31 +1685,506 @@
     return Array.from(map.values()).slice(0, 500);
   }
 
-  async function runOptimizer(force, forceCatalog) {
+  // ========================================================================
+  // 手动触发的持久化实测缓存（cart_maker.probeCache.v2）与可取消状态机（纯函数 + 薄 IO 封装）
+  // ========================================================================
+  const PROBE_CACHE_KEY = 'cart_maker.probeCache.v2';
+  const CACHE_SCHEMA_VERSION = 2;
+  const DEFAULT_CACHE_TTL_MIN = 45;
+  const CACHE_TTL_CHOICES = [15, 30, 45, 60, 120];
+  const CACHE_MAX_ENTRIES = 20;
+  const CACHE_PER_ENTRY_BYTES = 256 * 1024;
+  const CACHE_TOTAL_BYTES = 8 * 1024 * 1024;
+
+  function cmTruncate(s, n) {
+    const t = s == null ? '' : String(s);
+    return t.length > n ? t.slice(0, n) : t;
+  }
+  function cmByteSize(v) {
+    const txt = JSON.stringify(v);
+    try {
+      if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(txt).length;
+    } catch {}
+    return txt.length;
+  }
+  function cmDjb2(str) {
+    let h = 5381;
+    const s = String(str == null ? '' : str);
+    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+    return ('00000000' + h.toString(16)).slice(-8);
+  }
+  function cmRound2(x) {
+    const n = Number(x);
+    if (!Number.isFinite(n)) return 0;
+    return Math.round((n + Number.EPSILON) * 100) / 100;
+  }
+  function cmPruneDiscounts(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map((d) => ({
+      type: d && d.type != null ? Number(d.type) : null,
+      amount: d && Number.isFinite(Number(d.amount)) ? Number(d.amount) : 0,
+      value: d && d.value != null && Number.isFinite(Number(d.value)) ? Number(d.value) : null,
+      valueType: d ? d.valueType : null,
+      displayType: cmTruncate(d && d.displayType, 24),
+    }));
+  }
+  function cmNormalizeLineItems(lineItems) {
+    const out = [];
+    for (const li of lineItems || []) {
+      if (!li || li.productId == null) continue;
+      const qty = Math.max(0, Math.floor(Number(li.quantity) || 0));
+      if (qty <= 0) continue;
+      const autoDisc = Array.isArray(li.discounts)
+        ? li.discounts.reduce((s, d) => s + (Number(d && d.type) !== 50 ? (Number(d && d.amount) || 0) : 0), 0)
+        : 0;
+      out.push({
+        pid: String(li.productId),
+        qty,
+        listUnit: cmRound2(Number(li.listPrice) || 0),
+        autoDisc: cmRound2(autoDisc),
+        brandCode: String(li.brandCode || ''),
+        isSpecial: !!(Array.isArray(li.discounts) && li.discounts.some((d) => Number(d.type) === 1)),
+      });
+    }
+    out.sort((a, b) => (a.pid < b.pid ? -1 : a.pid > b.pid ? 1 : 0));
+    return out;
+  }
+  function cmCartFingerprint(lineItems) {
+    const norm = cmNormalizeLineItems(lineItems);
+    const joined = norm.map((n) => `${n.pid}:${n.qty}:${n.listUnit}:${n.autoDisc}:${n.brandCode}:${n.isSpecial ? 1 : 0}`).join('|');
+    return cmDjb2(joined);
+  }
+  function cmCartCountry(cart) {
+    return String((cart && cart.country) || (typeof state !== 'undefined' && state.pageCtx && (state.pageCtx.countryCode || state.pageCtx.country)) || '').trim().toUpperCase();
+  }
+  function cmBuildCacheKey({ scope, country, currencyCode, fingerprint }) {
+    return `cmv2:${scope === 'all' ? 'all' : 'cn'}:${String(country || '').trim().toUpperCase()}:${String(currencyCode || '').trim().toUpperCase()}:${String(fingerprint || '')}`;
+  }
+  function cmTtlMs(ttlMin) {
+    const m = CACHE_TTL_CHOICES.includes(Number(ttlMin)) ? Number(ttlMin) : DEFAULT_CACHE_TTL_MIN;
+    return m * 60 * 1000;
+  }
+  function cmProbeFresh(p, now, ttlMs) {
+    if (!p || !Number.isFinite(Number(p.probedAt)) || Number(now) - Number(p.probedAt) > ttlMs) return false;
+    // 网络超时(0)与限流(429)属于临时失败，下次手动智能匹配应自动重试而非直接复用
+    if (Number(p.status) === 0 || Number(p.status) === 429) return false;
+    return true;
+  }
+  function cmEntryFresh(entry, now, ttlMs) {
+    return !!entry && Number(entry.schemaVersion) === CACHE_SCHEMA_VERSION
+      && Number.isFinite(Number(entry.savedAt)) && Number(now) - Number(entry.savedAt) <= ttlMs;
+  }
+  function cmPruneBaseCart(cart) {
+    if (!cart || typeof cart !== 'object') return null;
+    return {
+      country: String(cart.country || ''),
+      currencyCode: String(cart.currencyCode || ''),
+      subTotal: cart.subTotal != null && Number.isFinite(Number(cart.subTotal)) ? Number(cart.subTotal) : null,
+      adjustedSubTotal: cart.adjustedSubTotal != null && Number.isFinite(Number(cart.adjustedSubTotal)) ? Number(cart.adjustedSubTotal) : null,
+      cartTotal: cart.cartTotal != null && Number.isFinite(Number(cart.cartTotal)) ? Number(cart.cartTotal) : null,
+      promoCode: cart.promoCode ? String(cart.promoCode) : null,
+      lineItems: (cart.lineItems || []).filter((li) => li && li.productId != null && Number(li.quantity) > 0).map((li) => ({
+        productId: li.productId,
+        quantity: Math.floor(Number(li.quantity) || 0),
+        title: cmTruncate(li.title, 90),
+        brandName: cmTruncate(li.brandName, 50),
+        brandCode: String(li.brandCode || ''),
+        partNumber: cmTruncate(li.partNumber, 40),
+        listPrice: Number(li.listPrice) || 0,
+        adjustedTotal: Number(li.adjustedTotal) || 0,
+        discounts: cmPruneDiscounts(li.discounts),
+      })),
+    };
+  }
+  function cmPruneProbe(probe) {
+    if (!probe || !probe.code) return null;
+    const cart = probe.cart || null;
+    const od = cart && cart.promoDiscount ? cart.promoDiscount : null;
+    const cdList = Array.isArray(cart && cart.cartDiscount) ? cart.cartDiscount : [];
+    const code = String(probe.code || '').trim().toUpperCase();
+    return {
+      code,
+      probedAt: Number(probe.probedAt || Date.now()),
+      ok: !!probe.ok,
+      status: Number(probe.status) || 0,
+      reason: cmTruncate(probe.reason || '', 120),
+      applied: probe.applied
+        ? {
+            code: String(probe.applied.code || code),
+            validApplied: !!probe.applied.validApplied,
+            rawAmount: Number(probe.applied.rawAmount) || 0,
+            invalidMessage: cmTruncate(probe.applied.invalidMessage || '', 160),
+          }
+        : null,
+      cart: cart
+        ? {
+            subTotal: cart.subTotal != null && Number.isFinite(Number(cart.subTotal)) ? Number(cart.subTotal) : null,
+            adjustedSubTotal: cart.adjustedSubTotal != null && Number.isFinite(Number(cart.adjustedSubTotal)) ? Number(cart.adjustedSubTotal) : null,
+            currencyCode: String(cart.currencyCode || ''),
+            country: String(cart.country || ''),
+            promoCode: cart.promoCode ? String(cart.promoCode).trim().toUpperCase() : null,
+            invalidPromoCodeMessage: cmTruncate(cart.invalidPromoCodeMessage || '', 160),
+            promoDiscount: od
+              ? {
+                  couponCode: od.couponCode ? String(od.couponCode).trim().toUpperCase() : null,
+                  couponCodeType: od.couponCodeType != null ? Number(od.couponCodeType) : null,
+                  validApplied: !!od.validApplied,
+                  rawAmount: Number(od.rawAmount) || 0,
+                  message: cmTruncate(od.message || '', 160),
+                  discountMessage: cmTruncate(od.discountMessage || '', 160),
+                  discountText: cmTruncate(od.discountText || '', 120),
+                  tooltipTexts: cmTruncate(od.tooltipTexts || '', 300),
+                }
+              : null,
+            cartDiscount: cdList.map((cd) => ({
+              discountType: cd && cd.discountType != null ? Number(cd.discountType) : null,
+              discountValue: cd && Number.isFinite(Number(cd.discountValue)) ? Number(cd.discountValue) : null,
+              discountValueType: cd ? cd.discountValueType : null,
+              discountMessage: cmTruncate(cd && cd.discountMessage, 120),
+              eligibleMessage: cmTruncate(cd && cd.eligibleMessage, 120),
+              appliedToProductsCount: cd && Number(cd.appliedToProductsCount) ? Number(cd.appliedToProductsCount) : 0,
+            })),
+            autoPromoCode: cart.autoPromoCode
+              ? { code: String(cart.autoPromoCode.code || ''), message: cmTruncate(cart.autoPromoCode.message || '', 160) }
+              : null,
+            promoProgressBar: cart.promoProgressBar
+              ? {
+                  code: String(cart.promoProgressBar.code || ''),
+                  message: cmTruncate(cart.promoProgressBar.message || '', 160),
+                  tooltip: cmTruncate(cart.promoProgressBar.tooltip || '', 160),
+                }
+              : null,
+            // 必须保留探针 lineItems（含 discounts 与 adjustedTotal），buildModelFromProbes 依赖它们算 eligible/基数
+            lineItems: Array.isArray(cart.lineItems)
+              ? cart.lineItems.map((li) => ({
+                  productId: li.productId,
+                  quantity: Number(li.quantity) || 0,
+                  listPrice: Number(li.listPrice) || 0,
+                  adjustedTotal: Number(li.adjustedTotal) || 0,
+                  brandCode: String(li.brandCode || ''),
+                  discounts: cmPruneDiscounts(li.discounts),
+                }))
+              : [],
+          }
+        : null,
+    };
+  }
+  function cmSelectCandidates(allCandidates, scope, country, isRestricted) {
+    const candidates = [];
+    const skipped = [];
+    const restrict = typeof isRestricted === 'function' ? isRestricted : () => false;
+    const applyCNFilter = String(country || '').toUpperCase() === 'CN';
+    for (const cand of allCandidates || []) {
+      const code = String((cand && cand.code) || cand || '').trim().toUpperCase();
+      if (!code) continue;
+      if (applyCNFilter && scope !== 'all' && restrict(cand)) {
+        skipped.push(code);
+        continue;
+      }
+      candidates.push({ ...(typeof cand === 'object' && cand ? cand : {}), code });
+    }
+    return { candidates, skipped };
+  }
+  function cmDiffProbes(entry, candidateCodes, now, ttlMs) {
+    const reuse = [];
+    const missing = [];
+    const expired = [];
+    const probes = (entry && entry.probes) || {};
+    for (const raw of candidateCodes || []) {
+      const code = String(raw || '').trim().toUpperCase();
+      if (!code) continue;
+      const p = probes[code];
+      if (!p) missing.push(code);
+      else if (cmProbeFresh(p, now, ttlMs)) reuse.push(code);
+      else expired.push(code);
+    }
+    return { reuse, missing, expired };
+  }
+  function cmMatchesBaseline(entry, current) {
+    if (!entry || !current) return false;
+    if (String(entry.country || '').toUpperCase() !== cmCartCountry(current)) return false;
+    const curCur = String(current.currencyCode || (typeof state !== 'undefined' && state.currencyCode) || '').toUpperCase();
+    if (String(entry.currencyCode || '').toUpperCase() !== curCur) return false;
+    return cmCartFingerprint(current.lineItems) === entry.fingerprint;
+  }
+  function cmPruneCatalog({ candidates, skippedCodes, fullCatalogCount, catalogSources }) {
+    return {
+      codes: (candidates || []).map((c) => String((c && c.code) || c || '').trim().toUpperCase()).filter(Boolean),
+      skippedCodes: (skippedCodes || []).map((c) => String((c && c.code) || c || '').trim().toUpperCase()).filter(Boolean),
+      fullCatalogCount: Number(fullCatalogCount) || 0,
+      catalogSources: catalogSources || { offers: 0, beeherb: 0, bundled: false },
+    };
+  }
+  function cmBuildEntry({ scope, country, currencyCode, currencySymbol, baseCart, catalog, probes, originalCode, now, metas, fxRates }) {
+    const fingerprint = cmCartFingerprint(baseCart && baseCart.lineItems);
+    const prunedProbes = {};
+    for (const p of probes || []) {
+      const pp = cmPruneProbe(p);
+      if (pp) prunedProbes[pp.code] = pp;
+    }
+    const cleanMetas = {};
+    for (const code of Object.keys(prunedProbes)) {
+      const m = (metas && metas[code]) || {};
+      cleanMetas[code] = {
+        title: cmTruncate(m.title || '', 160),
+        desc: cmTruncate(m.desc || '', 200),
+        note: cmTruncate(m.note || '', 160),
+        label: cmTruncate(m.label || '', 120),
+      };
+    }
+    return {
+      schemaVersion: CACHE_SCHEMA_VERSION,
+      savedAt: Number(now || Date.now()),
+      scope: scope === 'all' ? 'all' : 'cn',
+      country: String(country || ''),
+      currencyCode: String(currencyCode || ''),
+      currencySymbol: String(currencySymbol || ''),
+      fingerprint,
+      originalCode: originalCode ? String(originalCode).trim().toUpperCase() : null,
+      baseCart: cmPruneBaseCart(baseCart),
+      catalog: cmPruneCatalog(catalog || {}),
+      probes: prunedProbes,
+      metas: cleanMetas,
+      fxRates: Object.assign({}, fxRates || {}),
+    };
+  }
+  function cmEvictLru(entries, now, opts = {}) {
+    const maxEntries = opts.maxEntries || CACHE_MAX_ENTRIES;
+    const totalBudget = opts.totalBudget || CACHE_TOTAL_BYTES;
+    const map = new Map(Object.entries(entries || {}).filter(([, v]) => v && typeof v === 'object'));
+    const byAge = [...map.entries()].sort((a, b) => Number(a[1].savedAt || 0) - Number(b[1].savedAt || 0));
+    while (map.size > maxEntries && byAge.length) {
+      const oldest = byAge.shift();
+      map.delete(oldest[0]);
+    }
+    const sizes = new Map();
+    let total = 0;
+    for (const [k, v] of map) { const s = cmByteSize(v); sizes.set(k, s); total += s; }
+    while (total > totalBudget && map.size > 1) {
+      const oldest = [...map.entries()].sort((a, b) => Number(a[1].savedAt || 0) - Number(b[1].savedAt || 0))[0];
+      if (!oldest) break;
+      total -= sizes.get(oldest[0]) || 0;
+      map.delete(oldest[0]);
+    }
+    const out = {};
+    for (const [k, v] of map) out[k] = v;
+    return out;
+  }
+
+  async function loadProbeCacheStore() {
+    try {
+      if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return {};
+      const got = await chrome.storage.local.get(PROBE_CACHE_KEY);
+      const raw = got && got[PROBE_CACHE_KEY];
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        if (raw.entries && typeof raw.entries === 'object') return raw.entries;
+        return raw;
+      }
+    } catch {}
+    return {};
+  }
+  async function saveProbeCacheStore(entries) {
+    try {
+      if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return false;
+      await chrome.storage.local.set({ [PROBE_CACHE_KEY]: entries });
+      return true;
+    } catch (err) {
+      try { console.warn('[cart_maker] 缓存写入失败', err); } catch {}
+      return false;
+    }
+  }
+  async function persistProbeCacheEntry(cacheKey, entry) {
+    if (!cacheKey || !entry) return false;
+    let pruned = entry;
+    if (cmByteSize(pruned) > CACHE_PER_ENTRY_BYTES) {
+      // 超单条预算时截断更激进的文案重试一次；仍超则放弃写入该条
+      pruned = JSON.parse(JSON.stringify(entry));
+      for (const p of Object.values(pruned.probes || {})) {
+        if (p.cart) {
+          if (p.cart.invalidPromoCodeMessage) p.cart.invalidPromoCodeMessage = cmTruncate(p.cart.invalidPromoCodeMessage, 60);
+          if (p.cart.promoDiscount && p.cart.promoDiscount.tooltipTexts) p.cart.promoDiscount.tooltipTexts = cmTruncate(p.cart.promoDiscount.tooltipTexts, 80);
+        }
+      }
+      if (cmByteSize(pruned) > CACHE_PER_ENTRY_BYTES) return false;
+    }
+    const store = await loadProbeCacheStore();
+    store[cacheKey] = pruned;
+    const next = cmEvictLru(store, Date.now());
+    return saveProbeCacheStore(next);
+  }
+
+  class ProbeAbortError extends Error {
+    constructor(msg) {
+      super(msg || 'cancelled');
+      this.name = 'AbortError';
+      this.aborted = true;
+    }
+  }
+  function isProbeAbortErr(err) {
+    return !!(err && (err.aborted === true || err.name === 'AbortError'));
+  }
+  function sleepAbortable(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) { reject(new ProbeAbortError()); return; }
+      let timer = null;
+      const cleanup = () => { if (timer) clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
+      const onAbort = () => { cleanup(); reject(new ProbeAbortError()); };
+      timer = setTimeout(() => { cleanup(); resolve(); }, Math.max(0, Number(ms) || 0));
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  function currentOptScope() {
+    const opt = state.optimizer;
+    return opt.scope === 'all' || (opt.scope !== 'cn' && opt.testAllCodes) ? 'all' : 'cn';
+  }
+
+  function restoreCachedEntryToOptimizer(entry, meta = {}) {
+    const opt = state.optimizer;
+    opt.baseline = entry.baseCart;
+    opt.initialCart = opt.initialCart || entry.baseCart;
+    opt.originalCode = entry.originalCode || null;
+    opt.probes = Object.values(entry.probes || {});
+    opt.codes = (entry.catalog && entry.catalog.codes || []).slice();
+    opt.skippedCodes = (entry.catalog && entry.catalog.skippedCodes || []).slice();
+    opt.fullCatalogCount = entry.catalog ? Number(entry.catalog.fullCatalogCount) || opt.codes.length : opt.codes.length;
+    opt.catalogSources = entry.catalog ? entry.catalog.catalogSources : opt.catalogSources;
+    opt.fxRates = Object.assign({}, opt.fxRates || {}, entry.fxRates || {});
+    opt.catalogMetas = Object.assign({}, entry.metas || {}, opt.catalogMetas || {});
+    // 注意缓存的 metas 才是该批实测时的口径；合并后让缓存口径优先
+    for (const [k, v] of Object.entries(entry.metas || {})) opt.catalogMetas[k] = v;
+    opt.probedAt = entry.savedAt;
+    opt.cacheInfo = {
+      hit: true,
+      offline: !!meta.offline,
+      scope: entry.scope,
+      savedAt: entry.savedAt,
+      ageMin: Math.max(0, Math.round((Date.now() - entry.savedAt) / 60000)),
+      probeCount: opt.probes.length,
+      partialReuse: Number(meta.reusedCount) || 0,
+      ttlMin: CACHE_TTL_CHOICES.includes(Number(opt.cacheTtlMin)) ? Number(opt.cacheTtlMin) : DEFAULT_CACHE_TTL_MIN,
+    };
+    opt.dirty = false;
+    opt.testedSig = state.lastScrapeSig;
+    opt.partial = !!meta.partial;
+    opt.canceledNote = '';
+    opt.error = null;
+    return recomputeOptimization().then(() => {
+      opt.status = opt.error ? 'error' : (opt.plan ? 'done' : 'idle');
+      return opt.plan;
+    });
+  }
+
+  let offlineReplaySeq = 0;
+  async function tryOfflineCacheReplay(forceCheck = false) {
+    const opt = state.optimizer;
+    if (opt.status === 'running') return false;
+    const scope = currentOptScope();
+    const ttlMin = CACHE_TTL_CHOICES.includes(Number(opt.cacheTtlMin)) ? Number(opt.cacheTtlMin) : DEFAULT_CACHE_TTL_MIN;
+    opt.cacheTtlMin = ttlMin;
+    const seq = ++offlineReplaySeq;
+    let cartResp = null;
+    try { cartResp = await requestMain('getCartState', {}); } catch {}
+    if (seq !== offlineReplaySeq || opt.status === 'running' || !state.mounted) return false;
+    const curCart = cartResp && cartResp.ok && cartResp.cart ? cartResp.cart : null;
+    if (!curCart || !curCart.lineItems || !curCart.lineItems.length) {
+      opt.cacheInfo = { hit: false, reason: 'cart-unavailable', scope };
+      return false;
+    }
+    const now = Date.now();
+    const ttlMs = cmTtlMs(ttlMin);
+    const fingerprint = cmCartFingerprint(curCart.lineItems);
+    const key = cmBuildCacheKey({ scope, country: cmCartCountry(curCart), currencyCode: curCart.currencyCode || state.currencyCode, fingerprint });
+    const store = await loadProbeCacheStore();
+    if (seq !== offlineReplaySeq || opt.status === 'running' || !state.mounted) return false;
+    opt.lastOfflineKey = key;
+    const entry = store[key];
+    const fresh = cmEntryFresh(entry, now, ttlMs)
+      && Object.keys(entry.probes || {}).length > 0
+      && cmMatchesBaseline(entry, curCart);
+    if (!fresh) {
+      const prevPlanScope = opt.cacheInfo && opt.cacheInfo.scope;
+      opt.cacheInfo = { hit: false, scope, checkedAt: now, ttlMin, hasEntry: !!entry };
+      if (opt.baseline && opt.probes.length) {
+        opt.dirty = prevPlanScope && prevPlanScope !== scope ? true : (cmCartFingerprint(opt.baseline.lineItems) !== fingerprint);
+      } else {
+        opt.status = 'idle';
+        opt.plan = null;
+      }
+      if (state.mounted) renderUI();
+      return false;
+    }
+    // 保留当前购物车页面显示签名，不触发任何试码/改码/拆车
+    opt.initialCart = opt.initialCart || curCart;
+    await restoreCachedEntryToOptimizer(entry, { offline: true });
+    opt.cacheInfo.offline = true;
+    opt.lastScrapeAtCache = state.lastScrapeSig;
+    if (state.mounted) renderUI();
+    return true;
+  }
+
+  function cancelProbeRun() {
+    const opt = state.optimizer;
+    if (opt.status !== 'running') return false;
+    opt.cancelRequested = true;
+    opt.progressText = '正在取消实测并恢复原优惠码…';
+    if (opt.abortController) {
+      try { opt.abortController.abort(); } catch {}
+    }
+    if (state.mounted) renderUI();
+    return true;
+  }
+
+  async function runOptimizer(forceOrOptions, forceCatalogArg) {
     const opt = state.optimizer;
     if (opt.status === 'running') {
-      // 运行中再次点「刷新 / 重新优化」时不打断当前探测，但记录请求，结束后自动重新执行
-      if (force || forceCatalog) {
-        opt.pendingRerun = true;
-        opt.pendingForceCatalog = !!forceCatalog;
-      }
-      return;
+      // 运行中不排队、不自动重跑；如需停止请先点「取消实测」
+      return opt.runningPromise || Promise.resolve(false);
     }
-    if (state.restoring || (state.applying && state.applying.status === 'pending')) return;
-    const sig = `${state.lastScrapeSig}|${opt.testAllCodes ? 'all' : 'region'}`;
-    if (!force && opt.status === 'done' && opt.testedSig === sig && opt.model) return;
-    // 在任何 await 之前同步占位，防止同一 tick 内多个入口（刷新/重新优化/观察器回调）同时启动两轮优化
+    if (state.restoring || (state.applying && state.applying.status === 'pending')) return false;
+
+    const runOpts = (forceOrOptions && typeof forceOrOptions === 'object')
+      ? forceOrOptions
+      : { forceProbe: !!forceOrOptions, forceCatalog: !!forceCatalogArg };
+    const scope = runOpts.scope === 'all' || runOpts.scope === 'cn' ? runOpts.scope : currentOptScope();
+    const forceProbe = !!runOpts.forceProbe;
+    const forceCatalog = runOpts.forceCatalog != null ? !!runOpts.forceCatalog : false;
+    opt.scope = scope;
+    opt.testAllCodes = scope === 'all';
+    opt.cacheTtlMin = CACHE_TTL_CHOICES.includes(Number(runOpts.ttlMin))
+      ? Number(runOpts.ttlMin)
+      : (CACHE_TTL_CHOICES.includes(Number(opt.cacheTtlMin)) ? Number(opt.cacheTtlMin) : DEFAULT_CACHE_TTL_MIN);
+    const ttlMin = opt.cacheTtlMin;
+    const ttlMs = cmTtlMs(ttlMin);
+
     const runId = ++opt.runId;
+    offlineReplaySeq += 1; // 使任何进行中的离线缓存回放失效，避免覆盖本轮结果
+    const ac = new AbortController();
+    opt.abortController = ac;
+    opt.cancelRequested = false;
+    opt.notice = '';
     opt.status = 'running';
     opt.error = null;
-    opt.progress = { done: 0, total: 0, code: '' };
+    opt.partial = false;
+    opt.canceledNote = '';
+    opt.progress = { done: 0, total: 0, code: forceProbe ? '准备强制重测…' : '准备智能匹配…' };
     renderUI();
 
     let originalCode = null;
     let needsRestore = false;
     let restoredOriginalCode = false;
     let completed = false;
+    let canceled = false;
+    let offlineShortcutDone = false;
     let markerLastAt = 0;
+    let baseCart = null;
+    const probesByCode = {};
+    let reuseCount = 0;
+    let selectedCandidates = [];
+    let skippedCodes = [];
+    let fullCatalogCount = 0;
+    const sig = state.lastScrapeSig;
+
     opt.restoreFailed = false;
     const heartbeatMarker = () => {
       if (!needsRestore) return;
@@ -1685,225 +2195,324 @@
     };
     const restoreOriginalCode = async () => {
       if (restoredOriginalCode || !needsRestore) return true;
-      restoredOriginalCode = true;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const r = originalCode
             ? await requestMain('applyCoupon', { code: originalCode })
             : await requestMain('removeCoupon', {});
           if (r && r.ok) {
+            restoredOriginalCode = true;
             await clearPendingMarker(PAGE_OWNER);
             return true;
           }
         } catch {}
         if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
       }
-      // 恢复失败时至少移除半途测试的优惠码，避免把测试码留在购物车；保留心跳标记，稍后/下次打开页面还能重试恢复原码
       try { await requestMain('removeCoupon', {}); } catch {}
       opt.restoreFailed = true;
       schedulePendingRecovery(PENDING_STALE_MS + 1000);
       return false;
     };
 
-    try {
-      const ready = await waitMainWorldReady();
-      if (!ready) throw new Error('页面脚本尚未就绪，请刷新 iHerb 购物车页面后重试。');
-      // 0) 若存在上次崩溃/其他标签页留下的优惠码探测标记：活跃中的其它标签页先避让，过期标记先恢复原优惠码
-      const pendingMarker = await readPendingMarker();
-      if (pendingMarker) {
-        const age = Date.now() - Number(pendingMarker.updatedAt);
-        if (pendingMarker.owner !== PAGE_OWNER && age < PENDING_STALE_MS) {
-          throw new Error('检测到另一个标签页正在检测优惠码（或上次检测刚异常中断），请稍候几秒后再点「重新优化」；原优惠码会自动恢复。');
-        }
-        const okRecover = await recoverPendingMarker(pendingMarker);
-        if (!okRecover) throw new Error('检测到上次优惠码检测异常中断且暂时无法自动恢复原优惠码，请刷新页面后重试。');
-      }
-      // 1) 优惠码目录（iHerb 活动页 + beeherb.ru 全量优惠码）
-      opt.progress = {
-        done: 0,
-        total: 0,
-        code: forceCatalog
-          ? '正在强制刷新优惠码列表（iHerb 活动页 + beeherb.ru）…'
-          : '正在获取优惠码列表（iHerb 活动页 + beeherb.ru）…',
-      };
-      renderOptimizerProgress();
-      let catalog = null;
-      try { catalog = await fetchPromoCatalog(!!forceCatalog); } catch {}
-      if (catalog) rememberCatalogCodes(catalog.codes);
-      if (runId !== opt.runId || !state.mounted) return;
+    const job = (async () => {
+      try {
+        const ready = await waitMainWorldReady();
+        if (ac.signal.aborted) throw new ProbeAbortError();
+        if (!ready) throw new Error('页面脚本尚未就绪，请刷新 iHerb 购物车页面后重试。');
 
-      // 2) 初始购物车状态（记录原始优惠码，检测后恢复）
-      const initResp = await requestMain('getCartState', {});
-      const initialCart = initResp && initResp.cart ? initResp.cart : null;
-      originalCode = initialCart && initialCart.promoCode ? String(initialCart.promoCode).trim().toUpperCase() : null;
-      const allCandidates = collectCandidateCodes([initialCart]);
-      const country = (state.pageCtx && state.pageCtx.country) || '';
-      let candidates = allCandidates;
-      let skipped = [];
-      if (country === 'CN' && !opt.testAllCodes) {
-        candidates = allCandidates.filter((cand) => !isRegionRestrictedForCN(cand));
-        skipped = allCandidates.filter((cand) => isRegionRestrictedForCN(cand)).map((c) => c.code);
-      }
-      opt.fullCatalogCount = allCandidates.length;
-      opt.skippedCodes = skipped;
-      if (runId !== opt.runId || !state.mounted) return;
-
-      // 3) 移除优惠码，获取无码基准价格
-      needsRestore = true;
-      markerLastAt = Date.now();
-      await writePendingMarker(originalCode, PAGE_OWNER);
-      const baseResp = await requestMain('removeCoupon', {});
-      let baseCart = baseResp && baseResp.cart ? baseResp.cart : null;
-      if (!baseCart) {
-        const s = await requestMain('getCartState', {});
-        baseCart = s && s.cart ? s.cart : null;
-      }
-      if (!baseCart) throw new Error('无法读取购物车当前状态，请刷新 iHerb 页面后重试。');
-      if (
-        originalCode
-        && baseCart.promoCode
-        && String(baseCart.promoCode).trim().toUpperCase() === originalCode
-        && baseCart.promoDiscount
-        && baseCart.promoDiscount.validApplied
-      ) {
-        throw new Error('无法清除当前优惠码以获取无码基准价格，请稍后重试。');
-      }
-      // 清除原优惠码后接口新出现的 autoPromoCode / promoProgressBar 也加入本轮实测候选
-      for (const cand of collectCandidateCodes([baseCart])) {
-        if (candidates.some((c) => c.code === cand.code) || skipped.includes(cand.code)) continue;
-        if (country === 'CN' && !opt.testAllCodes && isRegionRestrictedForCN(cand)) {
-          skipped.push(cand.code);
-        } else {
-          candidates.push(cand);
-        }
-      }
-      opt.fullCatalogCount = candidates.length + skipped.length;
-      opt.skippedCodes = skipped;
-
-      // 4) 逐个实测优惠码
-      opt.progress = { done: 0, total: candidates.length, code: candidates[0] ? candidates[0].code : '' };
-      renderUI();
-      const probes = [];
-      for (let i = 0; i < candidates.length; i++) {
-        if (runId !== opt.runId || !state.mounted) return;
-        heartbeatMarker();
-        const cand = candidates[i];
-        opt.progress = { done: i, total: candidates.length, code: cand.code };
+        // 1) 优惠码目录（只抓网页/接口目录，不发 applyCoupon 试码请求）
+        opt.progress = { done: 0, total: 0, code: '正在获取优惠码候选列表（不试码）…' };
         renderOptimizerProgress();
-        let r = null;
-        try {
-          r = await requestMain('applyCoupon', { code: cand.code });
-        } catch (e) {
-          r = { ok: false, status: 0, reason: String((e && e.message) || e), applied: null, cart: null };
-        }
-        probes.push({
-          code: cand.code,
-          ok: !!(r && r.ok),
-          status: r ? r.status : 0,
-          reason: r ? r.reason || '' : '',
-          applied: r ? r.applied || null : null,
-          cart: r ? r.cart || null : null,
-        });
-        calibrateFxFromProbe(probes[probes.length - 1], candidates);
-        if (r && r.cart) {
-          if (r.cart.autoPromoCode) rememberAutoPromo(r.cart.autoPromoCode);
-          if (r.cart.promoProgressBar) rememberAutoPromo({ code: r.cart.promoProgressBar.code, message: r.cart.promoProgressBar.tooltip || r.cart.promoProgressBar.message });
-        }
-        opt.progress = { done: i + 1, total: candidates.length, code: cand.code };
-        await new Promise((resolve) => setTimeout(resolve, PROBE_GAP_MS));
-      }
-      if (runId !== opt.runId || !state.mounted) return;
+        let catalog = null;
+        try { catalog = await fetchPromoCatalog(forceCatalog); } catch {}
+        if (catalog) rememberCatalogCodes(catalog.codes);
+        if (ac.signal.aborted) throw new ProbeAbortError();
 
-      // 4b) 对被限流/网络异常（0/429/503）的优惠码做两轮冷却补测，避免漏掉可用码
-      const collectRetryIds = () => {
-        const idxs = [];
-        for (let i = 0; i < probes.length; i++) {
-          if (!probes[i].ok && (probes[i].status === 0 || probes[i].status === 429 || probes[i].status === 503)) idxs.push(i);
+        const initResp = await requestMain('getCartState', {});
+        const initialCart = initResp && initResp.cart ? initResp.cart : null;
+        originalCode = initialCart && initialCart.promoCode ? String(initialCart.promoCode).trim().toUpperCase() : null;
+        const allCandidates = collectCandidateCodes([initialCart]);
+        for (const cc of state.customCodes || []) {
+          if (!allCandidates.some((c) => c.code === cc)) allCandidates.push({ code: cc, title: '', desc: '', label: cc });
         }
-        return idxs;
-      };
-      let retryIdx = collectRetryIds();
-      for (let round = 0; round < 2 && retryIdx.length > 0; round++) {
+        const country = String((initialCart && initialCart.country) || (state.pageCtx && state.pageCtx.country) || '').toUpperCase();
+        const scoped = cmSelectCandidates(allCandidates, scope, country, (c) => isRegionRestrictedForCN(c));
+        let candidates = scoped.candidates;
+        skippedCodes = scoped.skipped.slice();
+        fullCatalogCount = allCandidates.length;
+
+        // 全缓存新鲜快捷路径：在 pendingMarker 恢复与 removeCoupon 之前检查；命中则 0 次改码请求、不写 marker 直接本地重算
+        if (!forceProbe && initialCart && Array.isArray(initialCart.lineItems) && initialCart.lineItems.length) {
+          const curFp = cmCartFingerprint(initialCart.lineItems);
+          const preKey = cmBuildCacheKey({ scope, country: cmCartCountry(initialCart), currencyCode: initialCart.currencyCode || state.currencyCode, fingerprint: curFp });
+          const preStore = await loadProbeCacheStore();
+          const preEntry = preStore[preKey];
+          if (preEntry && cmEntryFresh(preEntry, Date.now(), ttlMs) && cmMatchesBaseline(preEntry, initialCart) && Object.keys(preEntry.probes || {}).length > 0) {
+            const preDiff = cmDiffProbes(preEntry, candidates.map((c) => c.code), Date.now(), ttlMs);
+            if (preDiff.missing.length === 0 && preDiff.expired.length === 0) {
+              if (ac.signal.aborted) throw new ProbeAbortError();
+              opt.cacheKey = preKey;
+              opt.initialCart = initialCart;
+              opt.originalCode = originalCode || preEntry.originalCode || null;
+              await restoreCachedEntryToOptimizer(preEntry, { offline: true, reusedCount: preDiff.reuse.length });
+              opt.originalCode = originalCode || preEntry.originalCode || null;
+              opt.cacheInfo.reuseCount = preDiff.reuse.length;
+              opt.notice = `命中未过期缓存：复用 ${preDiff.reuse.length} 个码，未发起任何试码请求。`;
+              offlineShortcutDone = true;
+              completed = true;
+              return completed;
+            }
+          }
+        }
+
+        // 以下路径确实需要改码试测：先检查并恢复遗留 pendingMarker（防多标签页并发/崩溃残留）
+        const pendingMarker = await readPendingMarker();
+        if (pendingMarker) {
+          const age = Date.now() - Number(pendingMarker.updatedAt);
+          if (pendingMarker.owner !== PAGE_OWNER && age < PENDING_STALE_MS) {
+            throw new Error('检测到另一个标签页正在检测优惠码（或上次检测刚异常中断），请稍候几秒后再试；原优惠码会自动恢复。');
+          }
+          const okRecover = await recoverPendingMarker(pendingMarker);
+          if (!okRecover) throw new Error('上次优惠码检测异常中断且暂时无法自动恢复原优惠码，请刷新页面后重试。');
+        }
+        if (ac.signal.aborted) throw new ProbeAbortError();
+
+        // 2) 清除当前码以获取无码基准价格（仅限用户显式点击启动的本流程）
+        needsRestore = true;
+        markerLastAt = Date.now();
+        await writePendingMarker(originalCode, PAGE_OWNER);
+        if (ac.signal.aborted) throw new ProbeAbortError();
+        const baseResp = await requestMain('removeCoupon', {});
+        baseCart = baseResp && baseResp.cart ? baseResp.cart : null;
+        if (!baseCart) {
+          const s = await requestMain('getCartState', {});
+          baseCart = s && s.cart ? s.cart : null;
+        }
+        if (ac.signal.aborted) throw new ProbeAbortError();
+        if (!baseCart) throw new Error('无法读取购物车当前状态，请刷新 iHerb 页面后重试。');
+        if (originalCode && baseCart.promoCode && String(baseCart.promoCode).trim().toUpperCase() === originalCode && baseCart.promoDiscount && baseCart.promoDiscount.validApplied) {
+          throw new Error('无法清除当前优惠码以获取无码基准价格，请稍后重试。');
+        }
+
+        for (const cand of collectCandidateCodes([baseCart])) {
+          if (candidates.some((c) => c.code === cand.code) || skippedCodes.includes(cand.code)) continue;
+          if (country === 'CN' && scope !== 'all' && isRegionRestrictedForCN(cand)) {
+            skippedCodes.push(cand.code);
+          } else {
+            candidates.push(cand);
+          }
+        }
+        selectedCandidates = candidates;
+        fullCatalogCount = candidates.length + skippedCodes.length;
+        opt.fullCatalogCount = fullCatalogCount;
+        opt.skippedCodes = skippedCodes;
+
+        opt.baseline = baseCart;
+        opt.initialCart = initialCart || baseCart;
+        opt.originalCode = originalCode;
+        opt.testedSig = sig;
+
+        // 3) 查本地持久缓存，按 TTL 复用新鲜探针，只对缺失/过期差集实测
+        const fingerprint = cmCartFingerprint(baseCart.lineItems);
+        const cacheKey = cmBuildCacheKey({ scope, country: cmCartCountry(baseCart), currencyCode: baseCart.currencyCode || state.currencyCode, fingerprint });
+        opt.cacheKey = cacheKey;
+        const store = await loadProbeCacheStore();
+        const cachedEntry = store[cacheKey];
+        const now = Date.now();
+        const candidateCodes = candidates.map((c) => c.code);
+        const diff = (!forceProbe && cachedEntry && cmMatchesBaseline(cachedEntry, baseCart))
+          ? cmDiffProbes(cachedEntry, candidateCodes, now, ttlMs)
+          : { reuse: [], missing: candidateCodes.slice(), expired: [] };
+        reuseCount = diff.reuse.length;
+        if (!forceProbe && cachedEntry) {
+          for (const c of diff.reuse) probesByCode[c] = cachedEntry.probes[c];
+        }
+        opt.probes = Object.values(probesByCode);
+        const toProbeCodes = [...diff.missing, ...diff.expired];
         opt.progress = {
-          done: Math.max(0, probes.length - retryIdx.length),
-          total: probes.length,
-          code: round === 0 ? '接口限流/网络异常，稍候补测…' : '再次补测未完成的优惠码…',
+          done: 0,
+          total: toProbeCodes.length,
+          code: toProbeCodes.length === 0
+            ? `命中未过期缓存（复用 ${reuseCount} 码），正在计算方案…`
+            : `缓存复用 ${reuseCount} 码，待实测 ${toProbeCodes.length} 码…`,
         };
-        renderOptimizerProgress();
-        await new Promise((resolve) => setTimeout(resolve, round === 0 ? 2500 : 4500));
-        for (let k = 0; k < retryIdx.length; k++) {
-          if (runId !== opt.runId || !state.mounted) return;
+        renderUI();
+
+        // 4) 逐码实测差集，支持随时取消（取消立即中止等待并进入恢复原码流程）
+        for (let i = 0; i < toProbeCodes.length; i++) {
+          if (ac.signal.aborted) throw new ProbeAbortError();
           heartbeatMarker();
-          const idx = retryIdx[k];
-          const code = probes[idx].code;
-          opt.progress = { done: Math.max(0, probes.length - retryIdx.length) + k, total: probes.length, code };
-          renderOptimizerProgress();
+          const code = toProbeCodes[i];
+          opt.progress = { done: i, total: toProbeCodes.length, code: `实测中（复用缓存 ${reuseCount} 码）` };
+          opt.progress.code = toProbeCodes.length > 0 ? `${code}（${i + 1}/${toProbeCodes.length}，缓存已复用 ${reuseCount}）` : code;
+          renderUI();
           let r = null;
-          try { r = await requestMain('applyCoupon', { code }); } catch (e) { r = { ok: false, status: 0, reason: String((e && e.message) || e), applied: null, cart: null }; }
-          probes[idx] = {
+          try {
+            r = await requestMain('applyCoupon', { code });
+          } catch (e) {
+            r = { ok: false, status: 0, reason: String((e && e.message) || e), applied: null, cart: null };
+          }
+          if (ac.signal.aborted) {
+            // 本次请求已发出：先记录结果以便部分方案更完整，然后立刻退出
+            if (r && r.cart) {
+              probesByCode[code] = {
+                code, ok: !!(r && r.ok), status: r ? r.status : 0, reason: r ? r.reason || '' : '',
+                applied: r ? r.applied || null : null, cart: r.cart, probedAt: Date.now(),
+              };
+            }
+            throw new ProbeAbortError();
+          }
+          probesByCode[code] = {
             code,
             ok: !!(r && r.ok),
             status: r ? r.status : 0,
             reason: r ? r.reason || '' : '',
             applied: r ? r.applied || null : null,
             cart: r ? r.cart || null : null,
+            probedAt: Date.now(),
           };
-          calibrateFxFromProbe(probes[idx], candidates);
-          await new Promise((resolve) => setTimeout(resolve, round === 0 ? 1200 : 1800));
-        }
-        if (runId !== opt.runId || !state.mounted) return;
-        retryIdx = collectRetryIds();
-      }
-      if (runId !== opt.runId || !state.mounted) return;
-
-      // 5) 恢复原始优惠码
-      await restoreOriginalCode();
-
-      // 6) 保存探测结果并求最优解
-      opt.baseline = baseCart;
-      opt.probes = probes;
-      opt.initialCart = initialCart;
-      opt.testedSig = sig;
-      opt.progress = { done: probes.length, total: probes.length, code: '正在计算最优拆单与优惠码方案…' };
-      renderOptimizerProgress();
-      await recomputeOptimization();
-      if (runId !== opt.runId || !state.mounted) return;
-      completed = true;
-      opt.status = 'done';
-      renderUI();
-    } catch (err) {
-      if (runId !== opt.runId) return;
-      opt.status = 'error';
-      opt.error = err instanceof Error ? err.message : String(err);
-      renderUI();
-    } finally {
-      // 中途关闭面板 / 取消 / 异常退出时也必须恢复原优惠码，避免把半途测试的码留在购物车
-      if (!completed) {
-        await restoreOriginalCode();
-      }
-      if (!completed && runId === opt.runId && opt.status === 'running') {
-        opt.status = 'idle';
-        opt.progress = { done: 0, total: 0, code: '' };
-        if (state.mounted) {
+          const pList = Object.values(probesByCode);
+          calibrateFxFromProbe(probesByCode[code], candidates);
+          if (r && r.cart) {
+            if (r.cart.autoPromoCode) rememberAutoPromo(r.cart.autoPromoCode);
+            if (r.cart.promoProgressBar) rememberAutoPromo({ code: r.cart.promoProgressBar.code, message: r.cart.promoProgressBar.tooltip || r.cart.promoProgressBar.message });
+          }
+          opt.probes = pList;
+          opt.progress = { done: i + 1, total: toProbeCodes.length, code: `${code} · 缓存复用 ${reuseCount} / 新测 ${i + 1}（共需 ${toProbeCodes.length}）` };
           renderUI();
-          // 面板在恢复原优惠码期间被重新打开时，自动重新开始优化
-          setTimeout(() => {
-            if (state.mounted && opt.status === 'idle') runOptimizer(false);
-          }, 0);
+          await sleepAbortable(PROBE_GAP_MS, ac.signal);
+        }
+
+        // 4b) 仅对本轮新测且遇到限流/网络异常的码做最多两轮冷却补测（复用缓存码不重测）
+        const collectRetryCodes = () => Object.values(probesByCode)
+          .filter((p) => !p.ok && (p.status === 0 || p.status === 429 || p.status === 503) && !reuseSetHas(diff.reuse, p.code))
+          .map((p) => p.code);
+        for (let round = 0; round < 2; round++) {
+          const retryCodes = collectRetryCodes();
+          if (!retryCodes.length) break;
+          opt.progress = { done: 0, total: retryCodes.length, code: round === 0 ? '部分接口限流，稍后自动补测…' : '再次补测未完成优惠码…' };
+          renderUI();
+          await sleepAbortable(round === 0 ? 2500 : 4500, ac.signal);
+          for (let k = 0; k < retryCodes.length; k++) {
+            if (ac.signal.aborted) throw new ProbeAbortError();
+            heartbeatMarker();
+            const code = retryCodes[k];
+            opt.progress = { done: k, total: retryCodes.length, code: `补测 ${code}` };
+            renderUI();
+            let r = null;
+            try { r = await requestMain('applyCoupon', { code }); } catch (e) { r = { ok: false, status: 0, reason: String((e && e.message) || e), applied: null, cart: null }; }
+            probesByCode[code] = {
+              code, ok: !!(r && r.ok), status: r ? r.status : 0, reason: r ? r.reason || '' : '',
+              applied: r ? r.applied || null : null, cart: r ? r.cart || null : null, probedAt: Date.now(),
+            };
+            opt.probes = Object.values(probesByCode);
+            await sleepAbortable(round === 0 ? 1200 : 1800, ac.signal);
+          }
+        }
+
+        completed = true;
+        opt.progress = { done: toProbeCodes.length, total: toProbeCodes.length, code: '正在计算最优拆单与优惠码方案…' };
+        renderUI();
+      } catch (err) {
+        if (isProbeAbortErr(err) || ac.signal.aborted) {
+          canceled = true;
+        } else {
+          opt.error = err instanceof Error ? err.message : String(err);
         }
       }
-      if (opt.pendingRerun) {
-        const pendingForceCatalog = !!opt.pendingForceCatalog;
-        opt.pendingRerun = false;
-        opt.pendingForceCatalog = false;
-        if (state.mounted && runId === opt.runId) {
-          setTimeout(() => {
-            if (state.mounted && opt.status !== 'running') runOptimizer(true, pendingForceCatalog);
-          }, 0);
-        }
+    })();
+
+    opt.runningPromise = job;
+    try {
+      await job;
+    } finally {
+      if (offlineShortcutDone) {
+        if (needsRestore) { try { await restoreOriginalCode(); } catch {} }
+        if (opt.abortController === ac) opt.abortController = null;
+        opt.runningPromise = null;
+        opt.status = opt.error ? 'error' : (opt.plan ? 'done' : 'idle');
+        if (state.mounted) renderUI();
+        return !!opt.plan;
       }
+      // 不论完成、取消还是异常，统一在这里恢复一次原优惠码（恢复过程本身不可被中止）
+      if (needsRestore) {
+        try { await restoreOriginalCode(); } catch {}
+      }
+      if (opt.abortController === ac) opt.abortController = null;
+      opt.runningPromise = null;
+      const isCanceledRun = !!(opt.cancelRequested || canceled);
+      if (isCanceledRun) {
+        opt.partial = true;
+        opt.canceledNote = `已取消实测并已恢复购物车的原优惠码；本次已测结果已写入缓存，点击「智能匹配」可基于缓存继续出方案。`;
+      } else if (opt.error && !opt.probes.length) {
+        opt.status = 'error';
+        if (state.mounted) renderUI();
+        return false;
+      }
+
+      opt.probes = Object.values(probesByCode);
+      opt.baseline = baseCart || opt.baseline;
+
+      // 写入持久缓存（部分取消时也保存已实测的探针供下次复用）
+      try {
+        if (opt.baseline && opt.probes.length > 0 && Object.keys(probesByCode).length > 0) {
+          const fingerprint = cmCartFingerprint(opt.baseline.lineItems);
+          const cacheKey = opt.cacheKey || cmBuildCacheKey({ scope, country: opt.baseline.country || '', currencyCode: opt.baseline.currencyCode || state.currencyCode, fingerprint });
+          const entry = cmBuildEntry({
+            scope,
+            country: cmCartCountry(opt.baseline),
+            currencyCode: opt.baseline.currencyCode || state.currencyCode,
+            currencySymbol: state.currencySymbol,
+            baseCart: opt.baseline,
+            catalog: {
+              candidates: selectedCandidates.length ? selectedCandidates : opt.probes.map((p) => ({ code: p.code })),
+              skippedCodes,
+              fullCatalogCount,
+              catalogSources: opt.catalogSources,
+            },
+            probes: opt.probes,
+            originalCode,
+            now: Date.now(),
+            metas: opt.catalogMetas || {},
+            fxRates: opt.fxRates || {},
+          });
+          await persistProbeCacheEntry(cacheKey, entry);
+          opt.cacheInfo = {
+            hit: true,
+            offline: false,
+            scope,
+            savedAt: entry.savedAt,
+            probeCount: opt.probes.length,
+            reuseCount,
+            ttlMin,
+          };
+        }
+      } catch (cacheErr) {
+        try { console.warn('[cart_maker] 缓存保存跳过', cacheErr); } catch {}
+      }
+
+      if (isCanceledRun) {
+        // 取消路径：缓存已写入，不自动跑重型求解，立即释放界面与主线程（plan/model 保留原有一致对）
+        opt.status = opt.error && !opt.plan ? 'error' : 'done';
+        if (state.mounted) renderUI();
+        return true;
+      }
+
+      if (opt.baseline && opt.probes.length) {
+        try {
+          await recomputeOptimization();
+        } catch {}
+      }
+      opt.status = opt.error && !opt.plan ? 'error' : (opt.plan ? 'done' : 'idle');
+      if (state.mounted) renderUI();
     }
+    return completed;
   }
+
+  function reuseSetHas(list, code) {
+    return Array.isArray(list) && list.includes(code);
+  }
+
 
   function renderOptimizerProgress() {
     try {
@@ -1933,10 +2542,19 @@
       const model = buildModelFromProbes(baseCart, opt.probes, state.settings);
       opt.model = model;
       let plan = null;
-      try { plan = await optimizePartitionWithCore(model); } catch {}
+      let source = 'js-engine';
+      try {
+        plan = await optimizePartitionWithCore(model);
+        if (plan) source = 'wasm-core';
+      } catch {}
       if (seq !== recomputeOptimizationSeq) return opt.plan;
-      if (!plan) plan = optimizePartition(model);
+      if (!plan) {
+        plan = optimizePartition(model);
+        source = 'js-engine';
+      }
       if (seq !== recomputeOptimizationSeq) return opt.plan;
+      if (plan && typeof plan === 'object') plan.solverSource = source;
+      opt.solverSource = source;
       opt.plan = plan;
       opt.single = plan ? plan.single : null;
       opt.error = null;
@@ -1945,6 +2563,7 @@
     }
     return opt.plan;
   }
+
 
   function fxUsdToLocal(fxRates) {
     const local = String(state.currencyCode || '').toUpperCase();
@@ -2327,7 +2946,8 @@
       const tMsg = tMsgAny;
       // 若 API 已给出本地货币门槛，优先信任 API 档位，取消“门槛币种不可换算”的保守标记
       if (apiThresholdAdded) unknownTierThreshold = false;
-      tiers = normalizeTiers(tiers);
+      const textMinTierRaw = tiers.length ? Math.min(...tiers.map((t) => Number(t.min)).filter(Number.isFinite)) : null;
+    tiers = normalizeTiers(tiers);
 
       const validApplied = !!(probe.ok && probe.applied && probe.applied.validApplied && Number(probe.applied.rawAmount) > 0 && cart && !codeMismatch);
       if (validApplied) {
@@ -2393,6 +3013,25 @@
           }
         }
 
+        // 固定额建模：优先取优惠码对象固定面值，其次实测行 type=50 减免，最后实测减免额；绝不用 unitPrice 线性外推拆分
+        let type50Sum = 0;
+        for (const li of (cart.lineItems || [])) {
+          for (const d of (li.discounts || [])) if (Number(d.type) === 50) type50Sum += Number(d.amount) || 0;
+        }
+        let fixedOffVal = 0;
+        let capAmountVal = 0;
+        let capModeOk = false;
+        const minTierForNonRate = (() => {
+          const matchTier = tiers.find((t) => t.pct === appliedPctNumber);
+          if (matchTier) return matchTier.min;
+          if (tiers.length) {
+            const finiteMins = tiers.map((t) => Number(t.min)).filter(Number.isFinite);
+            if (finiteMins.length) return Math.min(...finiteMins);
+          }
+          // 绝不回退到整单 probeListSubtotal（会把「整单门槛」错当「每个拆单门槛」）
+          return Number.isFinite(textMinTierRaw) ? moneyRound(textMinTierRaw) : 0;
+        })();
+
         if (usePctModel) {
           if (unknownTierThreshold) {
             // 说明里的门槛币种无法换算：保守地只保留以实测购物车原价为门槛的当前档位
@@ -2404,7 +3043,6 @@
               if (t.pct == null) continue;
               if (probeListSubtotal + 1e-9 >= t.min && (!probeHit || t.min >= probeHit.min)) probeHit = t;
             }
-            // 实测 appliedPct 是当前规模下的真实折扣，若说明解析出的档位在实测规模下与之不符，以实测为准
             if (!probeHit || Math.abs(probeHit.pct - appliedPctNumber) > 0.01) {
               if (probeHit && probeHit.pct > appliedPctNumber) {
                 probeHit.pct = appliedPctNumber;
@@ -2414,26 +3052,69 @@
               tiers = normalizeTiers(tiers);
             }
           }
+        } else if (capWording && appliedPctNumber && appliedPctNumber > 0 && !hasNonPctType50) {
+          // 封顶百分比码：用保守 capAmount（实测本车减免额作为每单封顶额，模型折扣永不高于真实值）+ 实测百分比走 rateModel
+          const measDisc = Number(probe.applied && probe.applied.rawAmount) || type50Sum || 0;
+          const capVal = moneyRound(measDisc);
+          const capMin = Number.isFinite(textMinTierRaw) ? moneyRound(textMinTierRaw) : 0;
+          const capTiers = [{ min: capMin, pct: appliedPctNumber }];
+          if (capVal > 0) {
+            const candProf = {
+              code,
+              rateModel: true,
+              discountBase: 'list',
+              tiers: capTiers,
+              appliedPct: appliedPctNumber,
+              eligible,
+              unitPrice: anchorUnit,
+              threshold: capMin,
+              fixedOff: 0,
+              capAmount: capVal,
+            };
+            try {
+              const curCode = String(state.currencyCode || model.currencyCode || '').toUpperCase();
+              const decCap = ZERO_DECIMAL_CURRENCIES.has(curCode) ? 0 : 2;
+              const solverCap = SOLVER_ENGINE.createSolver({ ...model, profiles: [candProf] }, { decimals: decCap, brandCodes: Array.from(CN_BRAND_PROMO_BRANDS) });
+              const evCap = solverCap.evaluateOrderCore(items.map((it) => it.qty), [candProf]);
+              const actualGrossCap = Number(cart.adjustedSubTotal);
+              const zeroDecCap = ZERO_DECIMAL_CURRENCIES.has(state.currencyCode) ? 1 : 0;
+              const tolCap = Math.max(0.06, 0.012 * Math.max(1, items.length), zeroDecCap);
+              if (evCap && evCap.feasible !== false && Number.isFinite(actualGrossCap) && Math.abs(evCap.gross - actualGrossCap) <= tolCap) {
+                capModeOk = true;
+                capAmountVal = capVal;
+                tiers = capTiers.map((t) => ({ ...t }));
+                discountBase = 'list';
+              }
+            } catch {}
+          }
+          if (!capModeOk) {
+            // 封顶模型未能在整单口径自洽验证：退回非百分比保守模型（不做 rateModel 伪线性外推）
+            tiers = [{ min: minTierForNonRate, pct: null }];
+            const cv = Number(cd0 && cd0.discountValue);
+            fixedOffVal = cv > 0 && Number(cd0.discountValueType) !== 0 ? cv : (type50Sum > 0 ? type50Sum : 0);
+          }
         } else {
-          // 非百分比 / 固定金额 / 封顶 / 特殊规则：退化为“整单实测单价线性外推”模型
-          const matchTier = tiers.find((t) => t.pct === appliedPctNumber);
-          const minTier = matchTier
-            ? matchTier.min
-            : (tiers.length ? Math.min(...tiers.map((t) => t.min)) : (probeListSubtotal > 0 ? moneyRound(probeListSubtotal) : 0));
-          tiers = [{ min: minTier, pct: null }];
+          // 固定金额 / 非百分比模型：记录 fixedOff 与真实文本门槛，避免拆小单把折扣按单价无限放大
+          tiers = [{ min: minTierForNonRate, pct: null }];
+          const cv = Number(cd0 && cd0.discountValue);
+          let fv = cv > 0 && Number(cd0.discountValueType) !== 0 ? cv : 0;
+          if (!(fv > 0)) fv = type50Sum > 0 ? type50Sum : (Number(probe.applied && probe.applied.rawAmount) || 0);
+          fixedOffVal = fv > 0 ? moneyRound(fv) : 0;
         }
 
         const totalBase = items.reduce((t, it) => t + lineBaseTotal(it, it.qty), 0);
         const totalWith = items.reduce((t, it, idx) => t + moneyRound(anchorUnit[idx] * it.qty), 0);
         model.profiles.push({
           code,
-          rateModel: usePctModel,
+          rateModel: (usePctModel || capModeOk),
           discountBase,
           tiers,
           appliedPct: appliedPctNumber,
           eligible,
           unitPrice: anchorUnit,
           threshold: tiers.length ? Math.min(...tiers.map((t) => t.min)) : 0,
+          fixedOff: (usePctModel || capModeOk) ? 0 : fixedOffVal,
+          capAmount: capModeOk ? capAmountVal : 0,
           pct: appliedPctNumber,
           firstOrderOnly: parseFirstOrderOnly(metaText),
           maxUses: parseMaxUsesFromText(metaText),
@@ -2552,92 +3233,1042 @@
     };
   }
 
-  function evaluateOrder(counts, model, profilesOverride) {
-    const items = model.items;
-    const profiles = profilesOverride || model.profiles;
-    let listSubtotal = 0;
-    let baseSubtotal = 0;
-    let regularBaseSubtotal = 0;
-    let hasBrandQualifier = false;
-    let maxItemQty = 0;
-    for (let i = 0; i < items.length; i++) {
-      const k = counts[i];
-      if (!k) continue;
-      const it = items[i];
-        listSubtotal += moneyRound(it.listUnit * k);
-        const lineBase = lineBaseTotal(it, k);
-        baseSubtotal += lineBase;
-      if (!it.isSpecial) {
-        regularBaseSubtotal += lineBase;
-        if (CN_BRAND_PROMO_BRANDS.has(String(it.brandCode || '').toUpperCase())) hasBrandQualifier = true;
+  // ========================================================================
+  // 确定性求解内核（与 optimizer-core/src/lib.rs 同模型：整数计价 + 容量组 MCMF + 精确锚点 DP）
+  // ========================================================================
+  const SOLVER_ENGINE = (() => {
+// Deterministic integer-minor solver core shared conceptually by JS and Rust WASM.
+// Exact proof uses anchor-pruned memoized DP over (remaining item counts, group capacity usage vector).
+// Fixed-order coupon assignment uses min-cost max-flow over capacity groups (polynomial, exact).
+const INF = 0x3fffffff; // 1,073,741,823 minor units (>10M yuan), safe i32 sentinel
+
+function divHalfUp(n, d) { return Math.floor((n + (d >> 1)) / d); } // n >= 0, d > 0
+
+function normalizeBrandQual(it) {
+  if (it.qual != null) return !!it.qual;
+  const b = String(it.brandCode || '').toUpperCase();
+  return !it.isSpecial && (b === 'CGN' || b === 'DRB');
+}
+
+function createSolver(model, opts = {}) {
+  const items = model.items || [];
+  const n = items.length;
+  const isCN = model.isCN !== false;
+  const decimals = isCN ? (model.decimals != null ? model.decimals : 2) : (model.decimals || 0);
+  const scale = decimals === 0 ? 1 : 100;
+  const microDiv = scale === 1 ? 1000000 : 10000;
+  const taxBp = Math.round(Number(model.taxRate != null ? model.taxRate : 0.13) * 10000);
+  const taxFreeMinor = Math.round(Number(model.taxFreeMax != null ? model.taxFreeMax : 384) * scale);
+  const freeShipMinor = Math.round(Number(model.freeShippingMin != null ? model.freeShippingMin : 0) * scale);
+  const shipMinor = Math.round(Number(model.shippingFee != null ? model.shippingFee : 20) * scale);
+  const brandPromoMinor = Math.round(Number(model.brandPromoMin || 0) * scale);
+
+  function lineBaseInt(it, k) {
+    if (!k) return 0;
+    const price = it.listUnit > 0 ? it.listUnit : it.baseUnit;
+    const priceMicro = Math.round(price * 1e6);
+    const rule = it.baseRule;
+    if (rule && Array.isArray(rule.steps)) {
+      let line = divHalfUp(priceMicro * k, microDiv);
+      for (const step of rule.steps.slice(0, 16)) {
+        const pct = Number(step && step.pct);
+        if (!(pct > 0 && pct <= 95)) continue;
+        const pe4 = Math.round(pct * 10000);
+        const disc = divHalfUp(line * pe4, 1000000);
+        line -= disc;
       }
-      if (k > maxItemQty) maxItemQty = k;
+      return line;
     }
-    listSubtotal = moneyRound(listSubtotal);
-    baseSubtotal = moneyRound(baseSubtotal);
-    regularBaseSubtotal = moneyRound(regularBaseSubtotal);
-    const promoInfo = { regularBaseSubtotal, hasBrandQualifier };
-    const noneFinal = computeOrderFinal(baseSubtotal, baseSubtotal, listSubtotal, model, maxItemQty, promoInfo);
-    let best = {
-      code: null,
-      codeSavings: 0,
-      baseSubtotal,
-      listSubtotal,
-      pctUsed: null,
-      ...noneFinal,
-      feasible: model.isCN || baseSubtotal <= model.taxFreeMax + 1e-9,
-    };
-    const better = (cand, cur) => {
-      if (!cand.feasible) return false;
-      if (!cur.feasible) return true;
-      if (cand.total < cur.total - 1e-9) return true;
-      if (Math.abs(cand.total - cur.total) <= 1e-9 && cand.codeSavings > cur.codeSavings + 1e-9) return true;
-      return false;
-    };
-    for (const prof of profiles) {
-      let pct = null;
-      if (prof.rateModel && Array.isArray(prof.tiers) && prof.tiers.length) {
-        let hit = null;
-        for (const t of prof.tiers) {
-          if (t.pct == null) continue;
-          if (listSubtotal + 1e-9 >= t.min && (!hit || t.min >= hit.min)) hit = t;
-        }
-        if (!hit) continue;
-        pct = hit.pct;
-      } else if (prof.threshold && listSubtotal + 1e-9 < prof.threshold) {
-        continue;
-      }
-      let gross = 0;
-      if (prof.rateModel && pct != null) {
-        for (let i = 0; i < items.length; i++) {
-          const k = counts[i];
-          if (!k) continue;
-          gross += lineGrossWithPct(items[i], k, !!(prof.eligible && prof.eligible[i]), pct, prof.discountBase);
-        }
-      } else {
-        for (let i = 0; i < items.length; i++) {
-          const k = counts[i];
-          if (!k) continue;
-          const rawUnit = prof.unitPrice ? Number(prof.unitPrice[i]) : NaN;
-          const unit = Number.isFinite(rawUnit) ? rawUnit : items[i].baseUnit;
-          gross += moneyRound(unit * k);
-        }
-      }
-      gross = moneyRound(gross);
-      const final = computeOrderFinal(gross, baseSubtotal, listSubtotal, model, maxItemQty, promoInfo);
-      const cand = {
-        code: prof.code,
-        codeSavings: moneyRound(baseSubtotal - gross),
-        baseSubtotal,
-        listSubtotal,
-        pctUsed: pct,
-        ...final,
-        feasible: model.isCN || final.gross <= model.taxFreeMax + 1e-9,
-      };
-      if (better(cand, best)) best = cand;
-    }
-    return best;
+    return divHalfUp(Math.round(it.baseUnit * 1e6) * k, microDiv);
   }
+  function lineListPriceInt(it, k) {
+    if (!k) return 0;
+    const price = it.listUnit > 0 ? it.listUnit : it.baseUnit;
+    return divHalfUp(Math.round(price * 1e6) * k, microDiv);
+  }
+
+  const q = items.map((it) => Math.max(0, Math.floor(Number(it.qty) || 0)));
+  const totalUnits = q.reduce((a, b) => a + b, 0);
+  const active = [];
+  for (let i = 0; i < n; i++) if (q[i] > 0) active.push(i);
+  const m = active.length;
+
+  const lineBaseArr = new Array(m), lineListArr = new Array(m), linePriceArr = new Array(m), regBaseArr = new Array(m), qualArr = new Uint8Array(m);
+  for (let g = 0; g < m; g++) {
+    const it = items[active[g]];
+    const qi = q[active[g]];
+    lineBaseArr[g] = new Float64Array(qi + 1);
+    lineListArr[g] = new Float64Array(qi + 1);
+    linePriceArr[g] = new Float64Array(qi + 1);
+    regBaseArr[g] = new Float64Array(qi + 1);
+    qualArr[g] = normalizeBrandQual(it) ? 1 : 0;
+    for (let k = 0; k <= qi; k++) {
+      const lb = lineBaseInt(it, k);
+      const ll = divHalfUp(Math.round(it.listUnit * 1e6) * k, microDiv);
+      const lp = lineListPriceInt(it, k);
+      lineBaseArr[g][k] = lb; lineListArr[g][k] = ll; linePriceArr[g][k] = lp;
+      regBaseArr[g][k] = it.isSpecial ? 0 : lb;
+    }
+  }
+
+  const profiles = model.profiles || [];
+  const metaList = new Array(profiles.length);
+  const profClass = new Array(profiles.length).fill(-1);
+  const priceClasses = [];
+  const classMap = new Map();
+  profiles.forEach((p, pidx) => {
+    const rawTiers = Array.isArray(p.tiers) ? p.tiers : [];
+    const useRate = !!(p.rateModel && rawTiers.length);
+    const tiers = [];
+    if (useRate) {
+      for (const t of rawTiers) {
+        if (t && t.pct != null && Number.isFinite(Number(t.pct))) {
+          tiers.push([Math.round(Number(t.min) * scale), Math.round(Number(t.pct) * 10000)]);
+        }
+      }
+      tiers.sort((a, b) => a[0] - b[0]);
+    }
+    const thresholdMinor = Math.round(Number(p.threshold || 0) * scale);
+    const fixedOffMinor = p.fixedOff != null && Number(p.fixedOff) > 0 ? Math.round(Number(p.fixedOff) * scale) : 0;
+    const hasCap = p.capAmount != null && Number(p.capAmount) > 0 && Number.isFinite(Number(p.capAmount));
+    const capMinor = hasCap ? Math.round(Number(p.capAmount) * scale) : 0;
+    const unitMicro = new Array(n);
+    const elig = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const rawU = p.unitPrice ? Number(p.unitPrice[i]) : NaN;
+      const u = Number.isFinite(rawU) ? rawU : items[i].baseUnit;
+      unitMicro[i] = Math.round(u * 1e6);
+      elig[i] = !!(p.eligible && p.eligible[i]) ? 1 : 0;
+    }
+    const maxUsesRaw = Number(p.maxUses) || 0;
+    const maxUses = Math.min(1000000, Math.max(0, Math.floor(maxUsesRaw)));
+    const first = !!p.firstOrderOnly;
+    const key = JSON.stringify([useRate ? 1 : 0, p.discountBase === 'base' ? 1 : 0, thresholdMinor, fixedOffMinor, hasCap ? 1 : 0, capMinor, tiers, unitMicro, elig]);
+    let cid = classMap.get(key);
+    if (cid === undefined) {
+      cid = priceClasses.length;
+      classMap.set(key, cid);
+      priceClasses.push({ id: cid, repProfIdx: pidx, code: p.code, useRate, baseFlag: p.discountBase === 'base', thresholdMinor, fixedOffMinor, hasCap, capMinor, tiers, unitMicro, elig, key });
+    }
+    profClass[pidx] = cid;
+    metaList[pidx] = { first, maxUses };
+  });
+
+  const unlimClasses = [];
+  const unlimRepByClass = new Map();
+  for (let cid = 0; cid < priceClasses.length; cid++) {
+    for (let pidx = 0; pidx < profiles.length; pidx++) {
+      if (profClass[pidx] !== cid || metaList[pidx].first) continue;
+      const mu = metaList[pidx].maxUses;
+      if (mu === 0 || mu >= 1000000) { unlimClasses.push(cid); unlimRepByClass.set(cid, pidx); break; }
+    }
+  }
+  const capGroups = [];
+  for (let cid = 0; cid < priceClasses.length; cid++) {
+    const members = [];
+    for (let pidx = 0; pidx < profiles.length; pidx++) {
+      if (profClass[pidx] !== cid || metaList[pidx].first) continue;
+      const mu = metaList[pidx].maxUses;
+      if (mu > 0 && mu < 1000000) members.push({ p: pidx, maxUses: mu });
+    }
+    if (members.length) {
+      capGroups.push({ id: capGroups.length, isFirst: false, cls: cid, repProfIdx: members[0].p, capSum: members.reduce((s, x) => s + x.maxUses, 0), members });
+    }
+  }
+  const firstClasses = [];
+  const firstRepByClass = new Map();
+  for (let pidx = 0; pidx < profiles.length; pidx++) {
+    if (!metaList[pidx].first) continue;
+    const cid = profClass[pidx];
+    if (firstClasses.indexOf(cid) < 0) { firstClasses.push(cid); firstRepByClass.set(cid, pidx); }
+  }
+  let firstGroupId = -1;
+  if (firstClasses.length) {
+    firstGroupId = capGroups.length;
+    capGroups.push({ id: firstGroupId, isFirst: true, cls: firstClasses[0], clsList: firstClasses, repProfIdx: priceClasses[firstClasses[0]].repProfIdx, capSum: 1, members: [{ p: priceClasses[firstClasses[0]].repProfIdx, maxUses: 1 }] });
+  }
+  const G = capGroups.length;
+  const relevantClassSet = new Set(unlimClasses);
+  for (const g of capGroups) { if (g.isFirst) for (const c of g.clsList) relevantClassSet.add(c); else relevantClassSet.add(g.cls); }
+  const relevantClasses = Array.from(relevantClassSet).sort((a, b) => a - b);
+
+  const classEligG = priceClasses.map((pc) => { const a = new Uint8Array(m); for (let g = 0; g < m; g++) a[g] = pc.elig[active[g]]; return a; });
+  const classUnitMicroG = priceClasses.map((pc) => { const a = new Float64Array(m); for (let g = 0; g < m; g++) a[g] = pc.unitMicro[active[g]]; return a; });
+
+  function computeFinal(baseMinor, regBaseMinor, hasQual, grossMinor) {
+    let preTaxMinor = grossMinor, exempt = false, goodsCost = grossMinor;
+    if (isCN) {
+      preTaxMinor = divHalfUp(grossMinor * 10000, 10000 + taxBp);
+      if (preTaxMinor <= taxFreeMinor) { exempt = true; goodsCost = preTaxMinor; }
+    }
+    let freeShip = false, shipBasis = 'none';
+    if (baseMinor >= freeShipMinor && freeShipMinor >= 0) { if (freeShipMinor > 0 || baseMinor >= freeShipMinor) { freeShip = baseMinor >= freeShipMinor; } }
+    // Preserve exact old rule: baseSubtotal >= freeShippingMin (if freeShippingMin=0, free shipping applies)
+    freeShip = baseMinor >= freeShipMinor;
+    if (freeShip) shipBasis = 'standard';
+    else if (isCN && brandPromoMinor > 0 && hasQual && regBaseMinor >= brandPromoMinor) { freeShip = true; shipBasis = 'brand'; }
+    const shipping = freeShip ? 0 : shipMinor;
+    return { total: goodsCost + shipping, goodsCost, shipping, exempt, taxSaving: exempt ? grossMinor - preTaxMinor : 0, freeShip, shipBasis, gross: grossMinor, preTax: preTaxMinor };
+  }
+
+  function tierE4For(pc, listMinor) {
+    const tiers = pc.tiers;
+    if (!tiers.length) return -1;
+    let e4 = -1;
+    for (let i = 0; i < tiers.length; i++) { if (listMinor >= tiers[i][0]) e4 = tiers[i][1]; else break; }
+    return e4;
+  }
+
+  function evalClassMinor(gc, listMinor, _unused, baseMinor, regBaseMinor, hasQual, pc) {
+    let nz = pc._nzTmp;
+    const nzArr = [];
+    for (let g = 0; g < m; g++) if (gc[g]) nzArr.push(g);
+    const nzl = nzArr.length;
+    let gross = 0, pctUsed = null;
+    if (pc.useRate) {
+      const e4 = tierE4For(pc, listMinor);
+      if (e4 < 0) return null;
+      pctUsed = e4 / 10000;
+      let rawDisc = 0;
+      const eg = classEligG[pc.id];
+      const arrP = pc.baseFlag ? lineBaseArr : linePriceArr;
+      for (let t = 0; t < nzl; t++) {
+        const g = nzArr[t], k = gc[g];
+        if (eg[g]) {
+          const val = pc.baseFlag ? lineBaseArr[g][k] : arrP[g][k];
+          const disc = divHalfUp(val * e4, 1000000);
+          rawDisc += disc; gross += val - disc;
+        } else gross += lineBaseArr[g][k];
+      }
+      if (pc.hasCap && rawDisc > pc.capMinor) gross += rawDisc - pc.capMinor;
+    } else if (pc.fixedOffMinor > 0) {
+      if (listMinor < pc.thresholdMinor) return null;
+      const eg = classEligG[pc.id];
+      let anyElig = false, eligBase = 0;
+      for (let t = 0; t < nzl; t++) { const g = nzArr[t]; if (eg[g]) { anyElig = true; eligBase += lineBaseArr[g][gc[g]]; } }
+      if (!anyElig) return null;
+      gross = baseMinor - Math.min(pc.fixedOffMinor, eligBase);
+    } else {
+      if (pc.thresholdMinor > 0 && listMinor < pc.thresholdMinor) return null;
+      const ug = classUnitMicroG[pc.id];
+      for (let t = 0; t < nzl; t++) { const g = nzArr[t]; gross += divHalfUp(ug[g] * gc[g], microDiv); }
+    }
+    const f = computeFinal(baseMinor, regBaseMinor, hasQual, gross);
+    const feasible = isCN || gross <= taxFreeMinor;
+    return { total: f.total, goodsCost: f.goodsCost, shipping: f.shipping, exempt: f.exempt, taxSaving: f.taxSaving, freeShip: f.freeShip, shipBasis: f.shipBasis, gross: f.gross, preTax: f.preTax, pctUsed, codeSavings: baseMinor - gross, feasible };
+  }
+
+  function gcTotals(gc) {
+    let listMinor = 0, priceMinor = 0, baseMinor = 0, regBaseMinor = 0, hasQual = false;
+    for (let g = 0; g < m; g++) {
+      const k = gc[g];
+      if (!k) continue;
+      listMinor += lineListArr[g][k]; priceMinor += linePriceArr[g][k]; baseMinor += lineBaseArr[g][k]; regBaseArr[g][k]; regBaseMinor += regBaseArr[g][k];
+      if (qualArr[g]) hasQual = true;
+    }
+    return { listMinor, baseMinor, regBaseMinor, hasQual };
+  }
+
+  // Strict single-code evaluation on active-count vector; returns minor amounts (profIdx=-1 => no code)
+  function evalStrictFromGc(gc, profIdx) {
+    const { listMinor, baseMinor, regBaseMinor, hasQual } = gcTotals(gc);
+    if (profIdx < 0) {
+      const f = computeFinal(baseMinor, regBaseMinor, hasQual, baseMinor);
+      return { ...f, code: null, codeSavings: 0, pctUsed: null, feasible: isCN || baseMinor <= taxFreeMinor, profileIndex: -1 };
+    }
+    const cid = profClass[profIdx];
+    if (cid == null || cid < 0) return null;
+    const r = evalClassMinor(gc, listMinor, null, baseMinor, regBaseMinor, hasQual, priceClasses[cid]);
+    if (!r) return null;
+    return { ...r, profileIndex: profIdx, code: profiles[profIdx].code };
+  }
+
+  // Cache of subset summaries. Safe integer key only when stateCount fits safe integer domain.
+  const radices = active.map((i) => q[i] + 1);
+  const strides = new Array(m);
+  let stateCount = 1, safeStates = true;
+  for (let g = 0; g < m; g++) {
+    strides[g] = stateCount;
+    stateCount *= radices[g];
+    if (!Number.isSafeInteger(stateCount) || stateCount > 1e15) safeStates = false;
+  }
+  function activeGcToIdx(gc) { let idx = 0; for (let g = m - 1; g >= 0; g--) idx = idx * radices[g] + gc[g]; return idx; }
+  function idxToActiveGc(idx) { const gc = new Array(m); let t = idx; for (let g = 0; g < m; g++) { const r = radices[g]; gc[g] = t % r; t = (t - gc[g]) / r; } return gc; }
+  const maxSummaryCache = opts.maxSummaryCache || 500000;
+  const sumCache = new Map();
+  let sumEvalCalls = 0;
+
+  const denseSummary = safeStates && stateCount <= 2_000_000 ? new Array(stateCount) : null;
+
+  function computeSummaryFromGc(gc) {
+    sumEvalCalls++;
+    let listMinor = 0, baseMinor = 0, regBaseMinor = 0, hasQual = false;
+    for (let g = 0; g < m; g++) {
+      const k = gc[g];
+      if (!k) continue;
+      listMinor += lineListArr[g][k]; baseMinor += lineBaseArr[g][k]; regBaseMinor += regBaseArr[g][k];
+      if (qualArr[g]) hasQual = true;
+    }
+    const f0 = computeFinal(baseMinor, regBaseMinor, hasQual, baseMinor);
+    const noneFeas = isCN || baseMinor <= taxFreeMinor;
+    let uCost = noneFeas ? f0.total : INF, uProf = -1, uSave = 0;
+    const clsCost = new Float64Array(priceClasses.length).fill(INF);
+    const clsSave = new Float64Array(priceClasses.length).fill(0);
+    for (const cid of relevantClasses) {
+      const r = evalClassMinor(gc, listMinor, null, baseMinor, regBaseMinor, hasQual, priceClasses[cid]);
+      if (r && r.feasible) { clsCost[cid] = r.total; clsSave[cid] = r.codeSavings; }
+    }
+    for (const cid of unlimClasses) {
+      const cost = clsCost[cid];
+      if (cost >= INF) continue;
+      const save = clsSave[cid];
+      if (cost < uCost || (cost === uCost && save > uSave)) { uCost = cost; uProf = unlimRepByClass.get(cid); uSave = save; }
+    }
+    const limOpts = [];
+    for (const g of capGroups) {
+      let bestCost = INF, bestP = -1;
+      if (!g.isFirst) {
+        bestCost = clsCost[g.cls];
+        bestP = g.repProfIdx;
+      } else {
+        let bestCid = -1;
+        for (const cid of g.clsList) {
+          if (clsCost[cid] < bestCost || (clsCost[cid] === bestCost && (bestCid < 0 || clsSave[cid] > clsSave[bestCid]))) { bestCost = clsCost[cid]; bestP = firstRepByClass.get(cid); bestCid = cid; }
+        }
+      }
+      if (bestCost < uCost) limOpts.push({ g: g.id, cost: bestCost, p: bestP });
+    }
+    let bMin = uCost;
+    for (const o of limOpts) if (o.cost < bMin) bMin = o.cost;
+    return { bMin, uCost, uProf, limOpts };
+  }
+
+  function summaryFromGc(gc, preIdx) {
+    const useIntKey = safeStates && preIdx != null && Number.isSafeInteger(preIdx) && preIdx <= 1e15;
+    if (useIntKey && denseSummary) {
+      const d = denseSummary[preIdx];
+      if (d) return d;
+      const s = computeSummaryFromGc(gc);
+      denseSummary[preIdx] = s;
+      return s;
+    }
+    const key = useIntKey ? preIdx : gc.join(',');
+    const hit = sumCache.get(key);
+    if (hit) return hit;
+    const s = computeSummaryFromGc(gc);
+    if (sumCache.size < maxSummaryCache) sumCache.set(key, s);
+    return s;
+  }
+    function getSummary(idx) {
+    if (denseSummary) {
+      const d = denseSummary[idx];
+      if (d) return d;
+      const s = computeSummaryFromGc(idxToActiveGc(idx));
+      denseSummary[idx] = s;
+      return s;
+    }
+    return summaryFromGc(idxToActiveGc(idx), safeStates ? idx : undefined);
+  }
+  // Public evaluateOrder-compatible result (currency units)
+  function evaluateOrderCore(counts, profilesOverride) {
+    const gc = new Array(m);
+    for (let g = 0; g < m; g++) {
+      const kNeed = Math.max(0, Math.floor(Number(counts[active[g]]) || 0));
+      if (kNeed >= lineBaseArr[g].length) {
+        const oldB = lineBaseArr[g], oldL = lineListArr[g], oldP = linePriceArr[g], oldR = regBaseArr[g];
+        const fromK = oldB.length, cap = kNeed + 1;
+        const nb = new Float64Array(cap), nl = new Float64Array(cap), np = new Float64Array(cap), nr = new Float64Array(cap);
+        nb.set(oldB); nl.set(oldL); np.set(oldP); nr.set(oldR);
+        const it = items[active[g]];
+        for (let k = fromK; k < cap; k++) {
+          const lb = lineBaseInt(it, k);
+          nb[k] = lb;
+          nl[k] = divHalfUp(Math.round(it.listUnit * 1e6) * k, microDiv);
+          np[k] = lineListPriceInt(it, k);
+          nr[k] = it.isSpecial ? 0 : lb;
+        }
+        lineBaseArr[g] = nb; lineListArr[g] = nl; linePriceArr[g] = np; regBaseArr[g] = nr;
+      }
+      gc[g] = kNeed;
+    }
+    const { listMinor, baseMinor, regBaseMinor, hasQual } = gcTotals(gc);
+    const evNone = evalStrictFromGc(gc, -1);
+    let best = evNone;
+    const list = profilesOverride || profiles;
+    for (const p of list) {
+      let pidx = profiles.indexOf(p);
+      if (pidx < 0) pidx = profiles.findIndex((x) => x.code === p.code);
+      if (pidx < 0) continue;
+      const ev = evalStrictFromGc(gc, pidx);
+      if (!ev || !ev.feasible) continue;
+      if (!best.feasible || ev.total < best.total || (ev.total === best.total && ev.codeSavings > best.codeSavings)) best = ev;
+    }
+    return {
+      code: best.code || null, codeSavings: best.codeSavings / scale, baseSubtotal: baseMinor / scale, listSubtotal: listMinor / scale,
+      pctUsed: best.pctUsed != null ? best.pctUsed : null, total: best.total / scale, goodsCost: best.goodsCost / scale,
+      shipping: best.shipping / scale, exempt: best.exempt, taxSaving: best.taxSaving / scale, freeShip: best.freeShip,
+      shipBasis: best.shipBasis, regularBaseSubtotal: regBaseMinor / scale, hasBrandQualifier: hasQual,
+      gross: best.gross / scale, preTax: best.preTax / scale, feasible: !!best.feasible,
+      profileIndex: best.code != null ? best.profileIndex : -1,
+    };
+  }
+
+  // Exact min-cost max-flow assignment over capacity groups for a fixed set of order subsets (active-count vectors)
+  function mcmfAssign(summaries) {
+    const K = summaries.length;
+    if (!K) return { cost: 0, groupAssign: [] };
+    const L = G;
+    const N = K + L + 3, S = 0, T = N - 1, FG = K + L + 1;
+    const adj = Array.from({ length: N }, () => []);
+    function addEdge(u, v, cap, cost) {
+      const a = { u, v, rev: adj[v].length, cap, cost };
+      const b = { u: v, v: u, rev: adj[u].length, cap: 0, cost: -cost };
+      adj[u].push(a); adj[v].push(b);
+    }
+    for (let j = 0; j < K; j++) {
+      const oNode = 1 + j, s = summaries[j];
+      addEdge(S, oNode, 1, 0);
+      addEdge(oNode, T, 1, s.uCost);
+      for (const o of s.limOpts) addEdge(oNode, K + 1 + o.g, 1, o.cost);
+    }
+    for (const g of capGroups) {
+      const cNode = K + 1 + g.id;
+      if (g.isFirst) addEdge(cNode, FG, 1, 0);
+      else addEdge(cNode, T, Math.min(Math.max(1, g.capSum), K), 0);
+    }
+    addEdge(FG, T, firstGroupId >= 0 ? 1 : 0, 0);
+
+    const dist = new Array(N).fill(0), inq = new Array(N).fill(false), pe = new Array(N).fill(null);
+    let flow = 0, totalCost = 0;
+    while (flow < K) {
+      for (let i = 0; i < N; i++) { dist[i] = Infinity; inq[i] = false; pe[i] = null; }
+      dist[S] = 0; inq[S] = true;
+      const queue = [S]; let qh = 0;
+      while (qh < queue.length) {
+        const u = queue[qh++]; inq[u] = false;
+        const du = dist[u], au = adj[u];
+        for (let i = 0; i < au.length; i++) {
+          const e = au[i];
+          if (e.cap <= 0) continue;
+          const nd = du + e.cost;
+          if (nd < dist[e.v]) {
+            dist[e.v] = nd; pe[e.v] = e;
+            if (!inq[e.v]) { inq[e.v] = true; queue.push(e.v); }
+          }
+        }
+      }
+      if (!pe[T]) break;
+      let d = K - flow, pathCost = 0, v = T, steps = 0;
+      while (v !== S) {
+        const e = pe[v];
+        if (!e || e.v !== v || ++steps > N) throw new Error('mcmf bad path');
+        if (e.cap < d) d = e.cap;
+        pathCost += e.cost; v = e.u;
+      }
+      v = T;
+      while (v !== S) { const e = pe[v]; e.cap -= d; adj[v][e.rev].cap += d; v = e.u; }
+      flow += d; totalCost += pathCost * d;
+    }
+    // baseline direct edge carries flow iff its residual cap is 0 (S->oNode sent 1 unit somewhere)
+    const groupAssign = new Array(K).fill(-1);
+    for (let j = 0; j < K; j++) {
+      const oNode = 1 + j;
+      for (const e of adj[oNode]) {
+        if (e.u === oNode && e.v >= K + 1 && e.v <= K + L && e.cap === 0) { groupAssign[j] = e.v - (K + 1); break; }
+      }
+    }
+    // Sum strict totals of assigned baseline/group options must equal flow cost; compute per-order assigned cost
+    const perOrderCost = new Array(K);
+    for (let j = 0; j < K; j++) {
+      const s = summaries[j];
+      if (groupAssign[j] < 0) perOrderCost[j] = s.uCost;
+      else {
+        const opt = s.limOpts.find((o) => o.g === groupAssign[j]);
+        perOrderCost[j] = opt ? opt.cost : s.uCost;
+      }
+    }
+    perOrderCost.reduce((a, b) => a + b, 0);
+    return { cost: perOrderCost.reduce((a, b) => a + b, 0), groupAssign, perOrderCost, flow };
+  }
+
+  // Expand group assignment to concrete profile indices (members of a non-first group share price class & sum capacity)
+  function expandGroupAssignment(summaries, groupAssign) {
+    const K = summaries.length;
+    const chosen = new Array(K).fill(-1);
+    const groupOrders = capGroups.map(() => []);
+    for (let j = 0; j < K; j++) {
+      const gid = groupAssign[j];
+      if (gid < 0) chosen[j] = summaries[j].uProf;
+      else groupOrders[gid].push(j);
+    }
+    for (const g of capGroups) {
+      const list = groupOrders[g.id];
+      if (!list.length) continue;
+      if (g.isFirst) { chosen[list[0]] = summaries[list[0]].limOpts.find((o) => o.g === g.id).p; continue; }
+      const rem = g.members.map((x) => x.maxUses);
+      const memLen = g.members.length;
+      let mi = 0;
+      for (const j of list) {
+        let guard = 0, found = -1;
+        while (guard < memLen * 2 + 2) {
+          if (rem[mi] > 0) { found = g.members[mi].p; rem[mi]--; mi = (mi + 1) % memLen; break; }
+          mi = (mi + 1) % memLen; guard++;
+        }
+        if (found < 0) return null; // should never happen since k <= sum maxUses
+        chosen[j] = found;
+      }
+    }
+    return chosen;
+  }
+
+  const partCache = new Map();
+  function evalPartition(ordersGc) {
+    const pkey = ordersGc.map((gc) => gc.join(',')).sort().join(';');
+    const hit = partCache.get(pkey);
+    if (hit) return hit;
+    const sums = ordersGc.map((gc) => summaryFromGc(gc, safeStates ? activeGcToIdx(gc) : undefined));
+    const mc = mcmfAssign(sums);
+    const chosen = expandGroupAssignment(sums, mc.groupAssign);
+    const res = { total: mc.cost, chosen, ordersGc: ordersGc.map((gc) => gc.slice()) };
+    if (partCache.size < 60000) partCache.set(pkey, res);
+    return res;
+  }
+
+  // Build public plan orders from active-gc list and chosen profile list with strict verification
+  function buildVerifiedOrders(ordersFull, chosenProf) {
+    const out = [];
+    let sumTotal = 0;
+    for (let j = 0; j < ordersFull.length; j++) {
+      const c = ordersFull[j];
+      if (!c.some((v) => v > 0)) continue;
+      const pidx = chosenProf[j] != null ? chosenProf[j] : -1;
+      const evC = evaluateOrderCore(c, pidx >= 0 ? [profiles[pidx]] : []);
+      // Also check old public pick semantics if all profiles were given for unlimited codes? Keep strict:
+      const gc = active.map((i) => c[i] || 0);
+      const strict = evalStrictFromGc(gc, pidx);
+      if (!strict || !strict.feasible) return null;
+      if (evC.code !== (pidx >= 0 ? profiles[pidx].code : null)) {
+        // For strict chosen code, must equal strict; mismatch means chosen wasn't strict-optimal among [p] (impossible unless tie).
+        if (Math.abs(evC.total - strict.total / scale) > 1e-9) return null;
+      }
+      out.push({ counts: c.slice(), code: pidx >= 0 ? profiles[pidx].code : null, profileIndex: pidx, total: strict.total / scale, ev: evaluateOrderCore(c, pidx >= 0 ? [profiles[pidx]] : []), totalMinor: strict.total });
+      sumTotal += strict.total;
+    }
+    return { orders: out, totalMinor: sumTotal };
+  }
+
+  function verifyAssignments(ordersFull, chosenProf) {
+    const countsUsed = new Array(n).fill(0);
+    const profUses = new Map(), codeUses = new Map();
+    let firstUsed = 0;
+    for (let j = 0; j < ordersFull.length; j++) {
+      const c = ordersFull[j], pidx = chosenProf[j];
+      for (let i = 0; i < n; i++) countsUsed[i] += c[i] || 0;
+      if (pidx >= 0) {
+        const meta = metaList[pidx];
+        profUses.set(pidx, (profUses.get(pidx) || 0) + 1);
+        const cd = profiles[pidx].code;
+        codeUses.set(cd, (codeUses.get(cd) || 0) + 1);
+        if (meta.first) firstUsed++;
+      }
+    }
+    for (let i = 0; i < n; i++) if (countsUsed[i] !== q[i]) return false;
+    if (firstUsed > 1) return false;
+    for (const [pidx, uses] of profUses) {
+      const mu = metaList[pidx].maxUses;
+      if (mu > 0 && mu < 1000000 && uses > mu) return false;
+      if (metaList[pidx].first && uses > 1) return false;
+    }
+    for (let pi = 0; pi < profiles.length; pi++) {
+      const mu = metaList[pi].maxUses;
+      if (mu > 0 && mu < 1000000 && (codeUses.get(profiles[pi].code) || 0) > mu) return false;
+    }
+    return true;
+  }
+
+  // ---------------- Deterministic heuristic ----------------
+  function makeRng(seed) { let s = seed >>> 0; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; }
+
+  function greedyStart(orderIndices, useCouponGuidance) {
+    const orders = [];
+    const addOne = (idx) => {
+      let bestO = -1, bestDelta = Infinity, bestCost = 0;
+      const solo = new Array(m).fill(0); solo[idx] = 1;
+      const sSolo = summaryFromGc(solo, safeStates ? activeGcToIdx(solo) : undefined);
+      const soloCost = useCouponGuidance ? sSolo.bMin : sSolo.uCost;
+      for (let j = 0; j < orders.length; j++) {
+        const c = orders[j];
+        if (c[idx] >= q[active[idx]]) continue;
+        c[idx]++;
+        const sc = summaryFromGc(c, safeStates ? activeGcToIdx(c) : undefined);
+        c[idx]--;
+        const cost = useCouponGuidance ? sc.bMin : sc.uCost;
+        const prevS = summaryFromGc(c, safeStates ? activeGcToIdx(c) : undefined);
+        const prevCost = useCouponGuidance ? prevS.bMin : prevS.uCost;
+        if (cost < INF / 2 && cost - prevCost < bestDelta) { bestDelta = cost - prevCost; bestO = j; bestCost = cost; }
+      }
+      if (bestO >= 0 && bestDelta < soloCost) orders[bestO][idx]++;
+      else orders.push(solo);
+    };
+    for (const idx of orderIndices) addOne(idx);
+    // Clean empty & merge pass evaluated with MCMF
+    let nonEmpty = orders.filter((o) => o.some((v) => v > 0));
+    for (let pass = 0; pass < 3; pass++) {
+      let changed = false;
+      for (let a = 0; a < nonEmpty.length; a++) {
+        for (let b = a + 1; b < nonEmpty.length; b++) {
+          const merged = nonEmpty[a].map((v, i) => v + nonEmpty[b][i]);
+          if (merged.some((v, i) => v > q[active[i]])) continue;
+          const oldP = evalPartition([nonEmpty[a], nonEmpty[b]]);
+          const newP = evalPartition([merged]);
+          if (newP.total < oldP.total) { nonEmpty[a] = merged; nonEmpty.splice(b, 1); changed = true; break; }
+        }
+        if (changed) break;
+      }
+      if (!changed) break;
+    }
+    return nonEmpty.filter((o) => o.some((v) => v > 0));
+  }
+
+  function localPolish(startOrders, maxEvals) {
+    let cur = startOrders.map((o) => o.slice());
+    let curEv = evalPartition(cur);
+    let evals = 1;
+    const orderCosts = () => cur.map((o) => { const s = summaryFromGc(o, safeStates ? activeGcToIdx(o) : undefined); return s.bMin; });
+    for (let round = 0; round < 8 && evals < maxEvals; round++) {
+      const cands = [];
+      const K = cur.length;
+      // Moves & pair merges & swaps (deterministic generation, capped)
+      for (let a = 0; a < K; a++) {
+        for (let b = 0; b < K; b++) {
+          if (a === b) continue;
+          const ca = cur[a], cb = cur[b];
+          // move whole small order (pair merge) once per unordered pair
+          if (a < b) {
+            const mg = ca.map((v, i) => v + cb[i]);
+            if (mg.every((v, i) => v <= q[active[i]])) {
+              const rest = cur.filter((_, idx) => idx !== a && idx !== b);
+              cands.push({ p: rest.concat([mg]), key: a + ':' + b });
+            }
+          }
+          // move up to 2 units per group a->b
+          for (let g = 0; g < m; g++) {
+            if (ca[g] <= 0) continue;
+            const cnt = Math.min(1, cb[g] > 0 || true ? ca[g] : 0);
+            const na = ca.slice(), nb = cb.slice();
+            na[g] -= cnt; nb[g] += cnt;
+            const naClean = na.some((v) => v > 0) ? na : null;
+            const p = cur.filter((_, idx) => idx !== a && idx !== b).slice();
+            if (naClean) p.push(naClean);
+            p.push(nb);
+            cands.push({ p });
+          }
+        }
+      }
+      // pair swaps of single groups (sample bounded)
+      const maxSwap = 2500;
+      let sw = 0;
+      for (let a = 0; a < K && sw < maxSwap; a++) {
+        for (let b = a + 1; b < K && sw < maxSwap; b++) {
+          for (let g1 = 0; g1 < m && sw < maxSwap; g1++) {
+            if (!cur[a][g1]) continue;
+            for (let g2 = 0; g2 < m && sw < maxSwap; g2++) {
+              if (g1 === g2 || !cur[b][g2]) continue;
+              const na = cur[a].slice(), nb = cur[b].slice();
+              na[g1]--; nb[g1]++; nb[g2]--; na[g2]++;
+              const p = cur.map((o) => o.slice());
+              p[a] = na.filter((v, idx) => true); p[b] = nb;
+              const cleaned = p.filter((o) => o.some((v) => v > 0));
+              cands.push({ p: cleaned });
+              sw++;
+            }
+          }
+        }
+      }
+      if (!cands.length) break;
+      // Deduplicate candidate partitions by key, score surrogate bMin
+      const seen = new Set();
+      const scored = [];
+      for (const c of cands) {
+        const key = c.p.map((o) => o.join(',')).sort().join(';');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        let sur = 0, ok = true;
+        for (const o of c.p) { const s = summaryFromGc(o, safeStates ? activeGcToIdx(o) : undefined).bMin; if (s >= INF) { ok = false; break; } sur += s; }
+        if (ok) scored.push({ p: c.p, sur });
+      }
+      scored.sort((x, y) => x.sur - y.sur);
+      const topN = Math.min(scored.length, 40);
+      let bestCand = null;
+      for (let i = 0; i < topN && evals < maxEvals; i++) {
+        const ep = evalPartition(scored[i].p);
+        evals++;
+        if (ep.total < curEv.total) { bestCand = { p: scored[i].p, ep }; break; }
+      }
+      if (!bestCand) break;
+      cur = bestCand.p.map((o) => o.slice());
+      curEv = bestCand.ep;
+    }
+    return { orders: cur, ev: curEv, evals };
+  }
+
+  function lnsPolish(baseOrders, rounds, evalsCap, seed) {
+    const rng = makeRng(seed);
+    let best = baseOrders.map((o) => o.slice());
+    let bestEv = evalPartition(best);
+    let evals = 1;
+    for (let r = 0; r < rounds && evals < evalsCap; r++) {
+      const work = best.map((o) => o.slice());
+      const K = work.length;
+      if (K < 2) break;
+      const a = Math.floor(rng() * K);
+      let b = Math.floor(rng() * (K - 1)); if (b >= a) b++;
+      const d = Math.floor(rng() * K);
+      const pool = [];
+      for (const idx of [a, b, d]) {
+        for (let g = 0; g < m; g++) for (let k = 0; k < work[idx][g]; k++) pool.push(g);
+        work[idx] = work[idx].map(() => 0);
+      }
+      // shuffle pool deterministic
+      for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); const t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
+      for (const g of pool) {
+        const opts = [];
+        for (let j = 0; j < work.length; j++) { work[j][g]++; const s = summaryFromGc(work[j], safeStates ? activeGcToIdx(work[j]) : undefined); work[j][g]--; if (s.bMin < INF) opts.push({ j, delta: s.bMin - summaryFromGc(work[j], safeStates ? activeGcToIdx(work[j]) : undefined).bMin }); }
+        const fresh = new Array(m).fill(0); fresh[g] = 1;
+        const sf = summaryFromGc(fresh, safeStates ? activeGcToIdx(fresh) : undefined);
+        if (sf.bMin < INF) opts.push({ j: -1, delta: sf.bMin });
+        opts.sort((x, y) => x.delta - y.delta);
+        const pick = opts.length && (rng() < 0.8 || opts.length === 1) ? opts[0] : opts[Math.floor(rng() * opts.length)];
+        if (!pick || pick.j < 0) work.push(fresh); else work[pick.j][g]++;
+      }
+      const cleaned = work.filter((o) => o.some((v) => v > 0));
+      const ep = evalPartition(cleaned);
+      evals++;
+      if (ep.total < bestEv.total) { best = cleaned; bestEv = ep; }
+    }
+    return { orders: best, ev: bestEv, evals };
+  }
+
+  function saPolish(baseOrders, iterations, seed) {
+    const rng = makeRng(seed);
+    let cur = baseOrders.map((o) => o.slice());
+    let costs = cur.map((o) => summaryFromGc(o, safeStates ? activeGcToIdx(o) : undefined).bMin);
+    let curSur = costs.reduce((a, b) => a + b, 0);
+    const bestStartEv = evalPartition(cur);
+    let bestOrders = cur.map((o) => o.slice()), bestEv = bestStartEv, bestSur = curSur;
+    const T0 = 900, T1 = 5; // in minor cents (~9 yuan to 0.05 yuan)
+    const bands = 64, bandLen = Math.max(1, Math.floor(iterations / bands));
+    let T = T0;
+    for (let step = 0; step < iterations; step++) {
+      if (step % bandLen === 0) T = T0 * Math.pow(T1 / T0, step / iterations);
+      const K = cur.length;
+      if (K < 2) break;
+      let a = Math.floor(rng() * K), b = Math.floor(rng() * (K - 1)); if (b >= a) b++;
+      const ca = cur[a], cb = cur[b];
+      const r = rng();
+      let na = null, nb = null;
+      if (r < 0.45) {
+        // move one random unit from a to b (or a whole small group)
+        const candG = [];
+        for (let g = 0; g < m; g++) if (ca[g] > 0) candG.push(g);
+        if (!candG.length) continue;
+        const g = candG[Math.floor(rng() * candG.length)];
+        na = ca.slice(); nb = cb.slice(); na[g]--; nb[g]++;
+        if (na.every((v) => v === 0)) { // merge whole order a into b if feasible
+          const merged = cb.map((v, i) => v + ca[i]);
+          if (merged.some((v, i) => v > q[active[i]])) continue;
+          const newOrder = merged;
+          const sm = summaryFromGc(newOrder, safeStates ? activeGcToIdx(newOrder) : undefined).bMin;
+          const delta = sm - costs[a] - costs[b];
+          if (delta <= 0 || rng() < Math.exp(-delta / T)) {
+            cur = cur.filter((_, idx) => idx !== a && idx !== b).concat([newOrder]);
+            costs = cur.map((o) => summaryFromGc(o, safeStates ? activeGcToIdx(o) : undefined).bMin);
+            curSur = costs.reduce((x, y) => x + y, 0);
+            if (curSur < bestSur) { bestSur = curSur; const ep = evalPartition(cur); if (ep.total < bestEv.total) { bestEv = ep; bestOrders = cur.map((o) => o.slice()); } }
+          }
+          continue;
+        }
+      } else if (r < 0.85) {
+        // swap single unit between a and b
+        const ga = [], gb = [];
+        for (let g = 0; g < m; g++) { if (ca[g] > 0) ga.push(g); if (cb[g] > 0) gb.push(g); }
+        if (!ga.length || !gb.length) continue;
+        const g1 = ga[Math.floor(rng() * ga.length)], g2 = gb[Math.floor(rng() * gb.length)];
+        if (g1 === g2) continue;
+        na = ca.slice(); nb = cb.slice(); na[g1]--; nb[g1]++; nb[g2]--; na[g2]++;
+      } else {
+        // merge two orders and split nothing? handled above; try 2-unit move
+        const candG = [];
+        for (let g = 0; g < m; g++) if (ca[g] >= 2) candG.push(g);
+        if (!candG.length) continue;
+        const g = candG[Math.floor(rng() * candG.length)];
+        na = ca.slice(); nb = cb.slice(); na[g] -= 2; nb[g] += 2;
+      }
+      if (na.some((v, i) => v > q[active[i]]) || nb.some((v, i) => v > q[active[i]])) continue;
+      const scA = summaryFromGc(na, safeStates ? activeGcToIdx(na) : undefined).bMin;
+      const scB = summaryFromGc(nb, safeStates ? activeGcToIdx(nb) : undefined).bMin;
+      const delta = scA + scB - costs[a] - costs[b];
+      if (delta <= 0 || rng() < Math.exp(-delta / T)) {
+        cur[a] = na; cur[b] = nb; costs[a] = scA; costs[b] = scB; curSur += delta;
+        if (curSur < bestSur - 1e-9 || step % 1500 === 1499) {
+          if (curSur < bestSur - 1e-9) bestSur = curSur;
+          const ep = evalPartition(cur);
+          if (ep.total < bestEv.total) { bestEv = ep; bestOrders = cur.map((o) => o.slice()); }
+        }
+      }
+    }
+    const finalEp = evalPartition(bestOrders);
+    if (finalEp.total < bestEv.total) bestEv = finalEp;
+    return { orders: bestOrders, ev: bestEv };
+  }
+
+  function heuristicSolve(effortScale = 1) {
+    const starts = [];
+    const baseOrder = [];
+    for (let g = 0; g < m; g++) for (let k = 0; k < q[active[g]]; k++) baseOrder.push(g);
+    const byListDesc = baseOrder.slice().sort((a, b) => (items[active[b]].listUnit || items[active[b]].baseUnit) - (items[active[a]].listUnit || items[active[a]].baseUnit));
+    const byListAsc = byListDesc.slice().reverse();
+    starts.push(greedyStart(byListDesc, true));
+    starts.push(greedyStart(byListDesc, false));
+    starts.push(greedyStart(byListAsc, true));
+    const rng = makeRng(20261226);
+    const extraStarts = Math.max(4, Math.round(10 * effortScale));
+    for (let s = 0; s < extraStarts; s++) {
+      const perm = byListDesc.slice();
+      for (let i = perm.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); const t = perm[i]; perm[i] = perm[j]; perm[j] = t; }
+      starts.push(greedyStart(perm, s % 2 === 0));
+    }
+    const ranked = starts.map((o) => ({ o, ev: evalPartition(o) })).sort((a, b) => a.ev.total - b.ev.total);
+    const topK = Math.min(ranked.length, totalUnits <= 24 ? 6 : 4);
+    let bestOrders = ranked[0].o, bestEv = ranked[0].ev;
+    const localCap = Math.max(300, Math.round((totalUnits <= 24 ? 1200 : 1800) * effortScale));
+    for (let i = 0; i < topK; i++) {
+      const lp = localPolish(ranked[i].o, localCap);
+      if (lp.ev.total < bestEv.total) { bestEv = lp.ev; bestOrders = lp.orders; }
+    }
+    const saIters = Math.max(4000, Math.round((totalUnits <= 24 ? 18000 : totalUnits <= 48 ? 24000 : 30000) * effortScale));
+    const sa = saPolish(bestOrders, saIters, 778899);
+    if (sa.ev.total < bestEv.total) { bestEv = sa.ev; bestOrders = sa.orders; }
+    const lnsRounds = Math.max(20, Math.round((totalUnits <= 24 ? 120 : 90) * effortScale));
+    const lns = lnsPolish(bestOrders, lnsRounds, Math.round(600 * effortScale) + 200, 99173);
+    if (lns.ev.total < bestEv.total) { bestEv = lns.ev; bestOrders = lns.orders; }
+    const lp2 = localPolish(bestOrders, Math.round(localCap * 0.6));
+    if (lp2.ev.total < bestEv.total) { bestEv = lp2.ev; bestOrders = lp2.orders; }
+    return { ordersGc: bestOrders, ev: bestEv };
+  }
+
+  // ---------------- Exact memoized DP over (stateIdx, group cap state) with anchor pruning ----------------
+  // Group usage vector encoded in mixed radix: radix_g = min(capSum_g, totalUnits) + 1 (firstGroup radix 2).
+  const dimRadices = capGroups.map((g) => (g.isFirst ? 2 : Math.min(Math.max(1, g.capSum), Math.max(1, totalUnits)) + 1));
+  let dimCount = 1;
+  for (let i = 0; i < G; i++) { dimCount *= dimRadices[i]; if (!Number.isSafeInteger(dimCount) || dimCount > 1e15) { dimCount = -1; break; } }
+
+  function exactMemoDp(heurBest, budgets = {}) {
+    const maxUnits = budgets.maxUnits || 120;
+    if (totalUnits > maxUnits || m === 0 || !safeStates || dimCount < 0) return null;
+    const maxStateCount = budgets.maxStateCount || 1_200_000;
+    const maxCompleted = budgets.maxCompleted || 1_200_000;
+    const maxLeafOps = budgets.maxLeafOps || 60_000_000;
+    const maxNewSum = budgets.maxNewSum || 900_000;
+    if (stateCount > maxStateCount) return null;
+    // pairCount precheck
+    let pairCount = 1;
+    for (let g = 0; g < m; g++) { pairCount *= (radices[g] * (radices[g] + 1)) / 2; }
+    const maxPairs = budgets.maxPairs || 500_000_000;
+    if (pairCount > maxPairs) return null;
+
+    const dStrides = new Array(G);
+    let acc = 1;
+    for (let g = 0; g < G; g++) { dStrides[g] = acc; acc *= dimRadices[g]; }
+    const combTotal = stateCount * dimCount;
+    const useTyped = Number.isSafeInteger(combTotal) && combTotal <= 4_500_000;
+    const memoCost = useTyped ? new Int32Array(combTotal).fill(-1) : null;
+    const choiceSub = useTyped ? new Int32Array(combTotal) : null;
+    const choiceDim = useTyped ? new Int32Array(combTotal) : null;
+    const choiceOpt = useTyped ? new Int32Array(combTotal) : null;
+    const memoMap = useTyped ? null : new Map();
+    const mapChoiceSub = useTyped ? null : new Map(), mapChoiceDim = useTyped ? null : new Map(), mapChoiceOpt = useTyped ? null : new Map();
+
+    let completedStates = 0, leafOps = 0, aborted = false;
+    const subBuf = new Array(m).fill(0);
+    function getSumForLeaf(subIdx) {
+      if (denseSummary) { const d = denseSummary[subIdx]; if (d) return d; }
+      let t = subIdx;
+      for (let g = 0; g < m; g++) { const r = radices[g]; const dg = t % r; subBuf[g] = dg; t = (t - dg) / r; }
+      const s = computeSummaryFromGc(subBuf);
+      if (denseSummary) denseSummary[subIdx] = s;
+      return s;
+    }
+
+    function solveRec(stateIdx, dimUsed) {
+      const comb = stateIdx * dimCount + dimUsed;
+      if (useTyped) { const v = memoCost[comb]; if (v >= 0) return v; }
+      else { const v = memoMap.get(comb); if (v !== undefined) return v; }
+      if (stateIdx === 0) { if (useTyped) memoCost[comb] = 0; else memoMap.set(comb, 0); return 0; }
+      if (completedStates >= maxCompleted || leafOps >= maxLeafOps || sumEvalCalls - baseSumAtStart >= maxNewSum) { aborted = true; return INF; }
+      let bestCost = INF, bestSub = 0, bestNextDim = dimUsed, bestOpt = -1;
+      let first = 0;
+      while (first < m && ((Math.floor(stateIdx / strides[first]) % radices[first])) === 0) first++;
+
+      function recSub(pos, subIdx) {
+        if (aborted) return;
+        if (pos === m) {
+          if (subIdx === 0) return;
+          leafOps++;
+          if ((leafOps & 8191) === 0 && (leafOps >= maxLeafOps || sumEvalCalls - baseSumAtStart >= maxNewSum)) { aborted = true; return; }
+          const s = getSumForLeaf(subIdx);
+          const nextState = stateIdx - subIdx;
+          if (s.uCost < INF) {
+            const rc = solveRec(nextState, dimUsed);
+            if (aborted) return;
+            if (rc < INF) { const tot = s.uCost + rc; if (tot < bestCost) { bestCost = tot; bestSub = subIdx; bestNextDim = dimUsed; bestOpt = -1; } }
+          }
+          const lim = s.limOpts;
+          for (let li = 0; li < lim.length; li++) {
+            const o = lim[li];
+            const strideD = dStrides[o.g], radD = dimRadices[o.g];
+            const curDigit = Math.floor(dimUsed / strideD) % radD;
+            if (curDigit + 1 >= radD) continue;
+            const nextDim = dimUsed + strideD;
+            const rc = solveRec(nextState, nextDim);
+            if (aborted) return;
+            if (rc < INF) { const tot = o.cost + rc; if (tot < bestCost) { bestCost = tot; bestSub = subIdx; bestNextDim = nextDim; bestOpt = li; } }
+          }
+          return;
+        }
+        const digitPos = Math.floor(stateIdx / strides[pos]) % radices[pos];
+        for (let a = (pos === first ? 1 : 0); a <= digitPos; a++) {
+          subBuf[pos] = a;
+          recSub(pos + 1, subIdx + a * strides[pos]);
+          if (aborted) return;
+        }
+      }
+      recSub(0, 0);
+      if (aborted) return INF;
+      if (useTyped) { memoCost[comb] = bestCost; choiceSub[comb] = bestSub; choiceDim[comb] = bestNextDim; choiceOpt[comb] = bestOpt; }
+      else { memoMap.set(comb, bestCost); mapChoiceSub.set(comb, bestSub); mapChoiceDim.set(comb, bestNextDim); mapChoiceOpt.set(comb, bestOpt); }
+      completedStates++;
+      return bestCost;
+    }
+
+    const baseSumAtStart = sumEvalCalls;
+    const tStart = Date.now();
+    let fullCost;
+    try { fullCost = solveRec(stateCount - 1, 0); } catch (e) { return { completed: false, visited: completedStates, leafOps, ms: Date.now() - tStart }; }
+    if (aborted || fullCost >= INF) return { completed: false, visited: completedStates, leafOps, ms: Date.now() - tStart };
+    let curS = stateCount - 1, curD = 0, guard = 0;
+    const sels = [];
+    while (curS !== 0 && guard++ < 10000) {
+      const comb = curS * dimCount + curD;
+      const sub = useTyped ? choiceSub[comb] : mapChoiceSub.get(comb);
+      if (!sub) return { completed: false, visited: completedStates, leafOps, ms: Date.now() - tStart };
+      const nextD = useTyped ? choiceDim[comb] : mapChoiceDim.get(comb);
+      const optIdx = useTyped ? choiceOpt[comb] : mapChoiceOpt.get(comb);
+      const s = getSummary(sub);
+      const chosenProf = optIdx === -1 ? s.uProf : s.limOpts[optIdx].p;
+      sels.push({ stateIdx: sub, chosenProf });
+      curS -= sub; curD = nextD;
+    }
+    if (curS !== 0) return { completed: false, visited: completedStates, leafOps, ms: Date.now() - tStart };
+    const ordersFull = sels.map((x) => fullFromState(x.stateIdx));
+    const chosenProf = sels.map((x) => x.chosenProf);
+    if (!verifyAssignments(ordersFull, chosenProf)) return { completed: false, visited: completedStates, leafOps, ms: Date.now() - tStart };
+    let strictSum = 0;
+    for (let j = 0; j < sels.length; j++) {
+      const ev = evalStrictFromGc(idxToActiveGc(sels[j].stateIdx), chosenProf[j]);
+      if (!ev || !ev.feasible) return { completed: false, visited: completedStates, leafOps, ms: Date.now() - tStart };
+      strictSum += ev.total;
+    }
+    if (strictSum !== fullCost) return { completed: false, visited: completedStates, leafOps, ms: Date.now() - tStart, strictMismatch: strictSum - fullCost };
+    return { completed: true, costMinor: strictSum, ordersFull, chosenProf, visited: completedStates, leafOps, ms: Date.now() - tStart };
+  }
+
+  function fullFromState(stateIdx) {
+    const gc = idxToActiveGc(stateIdx);
+    const c = new Array(n).fill(0);
+    for (let g = 0; g < m; g++) c[active[g]] = gc[g];
+    return c;
+  }
+
+  function solveAll(options = {}) {
+    const t0 = Date.now();
+    const h = heuristicSolve(options.effortScale != null ? options.effortScale : 1);
+    const ordersFullH = h.ordersGc.map((gc) => { const c = new Array(n).fill(0); for (let g = 0; g < m; g++) c[active[g]] = gc[g]; return c; });
+    // Verify heuristic via strict per-order evaluation
+    let strictH = 0, hOk = verifyAssignments(ordersFullH, h.ev.chosen);
+    if (hOk) {
+      for (let j = 0; j < h.ordersGc.length; j++) { const ev = evalStrictFromGc(h.ordersGc[j], h.ev.chosen[j]); if (!ev || !ev.feasible) { hOk = false; break; } strictH += ev.total; }
+    }
+    if (!hOk) {
+      // fallback single-order safest partition: each unit in own order with best unlimited profile
+      const oo = [], cp = [];
+      for (let i = 0; i < n; i++) for (let k = 0; k < q[i]; k++) { const c = new Array(n).fill(0); c[i] = 1; oo.push(c); const gc = active.map((ai) => c[ai]); cp.push(summaryFromGc(gc).uProf); }
+      const evSum = oo.reduce((s, c, j) => { const gc = active.map((ai) => c[ai]); return s + evalStrictFromGc(gc, cp[j]).total; }, 0);
+      return { exact: false, totalMinor: evSum, ordersFull: oo, chosenProf: cp, ms: Date.now() - t0, heurFallback: true };
+    }
+    let bestOrders = ordersFullH, bestChosen = h.ev.chosen, bestCostMinor = strictH;
+    let exact = false, dpInfo = null;
+    if (options.skipExact !== true && totalUnits <= (opts.exactMaxUnits || 800)) {
+      dpInfo = exactMemoDp({ costMinor: bestCostMinor }, {
+        maxUnits: opts.exactMaxUnits || 120,
+        maxStateCount: opts.exactMaxStates || 1_200_000,
+        maxCompleted: opts.maxCompleted || 1_200_000,
+        maxLeafOps: opts.maxLeafOps || 60_000_000,
+        maxNewSum: opts.maxNewSum || 900_000,
+        maxPairs: opts.maxPairs || 500_000_000,
+      });
+            if (dpInfo && dpInfo.completed && dpInfo.costMinor <= bestCostMinor) {
+        exact = true;
+        if (dpInfo.costMinor < bestCostMinor) { bestOrders = dpInfo.ordersFull; bestChosen = dpInfo.chosenProf; bestCostMinor = dpInfo.costMinor; }
+      }
+    }
+    return {
+      exact, totalMinor: bestCostMinor, ordersFull: bestOrders, chosenProf: bestChosen, ms: Date.now() - t0,
+      dpVisited: dpInfo ? dpInfo.visited : -1, dpCompleted: dpInfo ? dpInfo.completed : false,
+    };
+  }
+
+  return {
+    cfg: { n, m, items, profiles, priceClasses, profClass, capGroups, firstGroupId, unlimClasses, isCN, scale, taxFreeMinor },
+    n, m, q, active, radices, strides, stateCount, safeStates,
+    summaryFromGc, getSummary, activeGcToIdx, idxToActiveGc, evalStrictFromGc,
+    evaluateOrderCore, mcmfAssign, evalPartition, verifyAssignments, heuristicSolve, exactMemoDp, solveAll,
+    expandGroupAssignment, buildVerifiedOrders,
+  };
+}
+    return { createSolver, INF, divHalfUp };
+  })();
+
+  function evaluateOrder(counts, model, profilesOverride = null) {
+    try { state.optimizer.profiles = new Map((model.profiles || []).map((p, i) => [p.code, i])); } catch {}
+    const curCode = model && model.currencyCode
+      ? String(model.currencyCode).toUpperCase()
+      : String(state.currencyCode || '').toUpperCase();
+    const decimals = ZERO_DECIMAL_CURRENCIES.has(curCode) ? 0 : 2;
+    const engine = SOLVER_ENGINE.createSolver(model, { decimals, brandCodes: Array.from(CN_BRAND_PROMO_BRANDS) });
+    const ev = engine.evaluateOrderCore(counts, profilesOverride || undefined);
+    return {
+      code: ev.code || null,
+      codeSavings: ev.codeSavings,
+      baseSubtotal: ev.baseSubtotal,
+      listSubtotal: ev.listSubtotal,
+      pctUsed: ev.pctUsed != null ? ev.pctUsed : null,
+      total: ev.total,
+      goodsCost: ev.goodsCost,
+      shipping: ev.shipping,
+      exempt: ev.exempt,
+      taxSaving: ev.taxSaving,
+      freeShip: ev.freeShip,
+      shipBasis: ev.shipBasis,
+      regularBaseSubtotal: ev.regularBaseSubtotal,
+      hasBrandQualifier: ev.hasBrandQualifier,
+      gross: ev.gross,
+      preTax: ev.preTax,
+      feasible: ev.feasible !== false,
+      profileIndex: ev.profileIndex != null ? ev.profileIndex : -1,
+    };
+  }
+
 
   function heuristicOrderIndices(subModel, q, strides) {
     const items = subModel.items;
@@ -2724,449 +4355,19 @@
   // 2) 多起点按免税容量装箱 + 模拟退火（移动/交换/拆分/合并/同款归拢）+ 确定性局部打磨，
   //    能量函数始终是「精确分配优惠码后的总实付」，避免把只用一次的首单码重复计入多单。
   function heuristicOptimizeOrders(subModel, q, strides, limitInfoInput) {
-    const items = subModel.items;
-    const n = items.length;
-    const units = [];
-    for (let i = 0; i < n; i++) {
-      for (let k = 0; k < q[i]; k++) units.push(i);
+    const res = solveWithJsEngine(subModel);
+    const out = [];
+    for (let j = 0; j < res.ordersFull.length; j++) {
+      const counts = res.ordersFull[j];
+      if (!counts || !counts.some((k) => k > 0)) continue;
+      const pidx = res.chosenProf[j];
+      const profP = pidx >= 0 ? subModel.profiles[pidx] : null;
+      const ev = evaluateOrder(counts, subModel, profP ? [profP] : []);
+      out.push({ counts: counts.slice(), ev });
     }
-    const U = units.length;
-    if (U === 0) return [];
-
-    const limitInfo = limitInfoInput || buildLimitDims(subModel);
-    const dims = limitInfo.dims;
-    const dimCount = limitInfo.dimCount;
-    const dimOfCode = limitInfo.dimOfCode;
-    const limitedProfiles = [];
-    const unlimitedProfiles = [];
-    for (const p of subModel.profiles || []) {
-      if (dimOfCode.has(p.code)) limitedProfiles.push(p);
-      else unlimitedProfiles.push(p);
-    }
-
-    const countsOfUnits = (unitList) => {
-      const c = new Array(n).fill(0);
-      for (const ui of unitList) c[units[ui]] += 1;
-      return c;
-    };
-    const cloneSol = (sol) => sol.map((o) => o.slice());
-
-    // 每个「订单商品数量组合」的候选码：不限次最优（含无码） + 每个受限码的最优结果
-    const optionCache = new Map();
-    const getOptions = (counts) => {
-      const key = counts.join(',');
-      let opt = optionCache.get(key);
-      if (opt) return opt;
-      const baseEv = evaluateOrder(counts, subModel, unlimitedProfiles);
-      const limited = [];
-      for (const p of limitedProfiles) {
-        const ev = evaluateOrder(counts, subModel, [p]);
-        if (ev.code === p.code && ev.feasible) {
-          const info = dimOfCode.get(p.code);
-          limited.push({
-            code: p.code,
-            ev,
-            dimIndex: info.dimIndex,
-            stride: dims[info.dimIndex].stride,
-          });
-        }
-      }
-      opt = { baseEv, limited };
-      optionCache.set(key, opt);
-      return opt;
-    };
-
-    // 给定拆单方案（unitList 数组），精确求最优优惠码分配（遵守首单码共享名额 / 限 N 单约束）
-    const solveAssignment = (sol) => {
-      const k = sol.length;
-      const optsList = new Array(k);
-      for (let j = 0; j < k; j++) {
-        optsList[j] = sol[j] && sol[j].length ? getOptions(countsOfUnits(sol[j])) : null;
-      }
-      if (!limitedProfiles.length) {
-        let cost = 0;
-        const choices = new Array(k).fill(null);
-        for (let j = 0; j < k; j++) {
-          const opts = optsList[j];
-          if (!opts) continue;
-          cost += opts.baseEv.total;
-          choices[j] = { ev: opts.baseEv, code: opts.baseEv.code || null };
-        }
-        return { cost, choices };
-      }
-      const S = dimCount;
-      let cur = new Array(S).fill(Infinity);
-      let curChoices = new Array(S).fill(null);
-      cur[0] = 0;
-      curChoices[0] = [];
-      for (let j = 0; j < k; j++) {
-        const opts = optsList[j];
-        if (!opts) continue;
-        const nxt = new Array(S).fill(Infinity);
-        const nxtChoices = new Array(S).fill(null);
-        for (let ds = 0; ds < S; ds++) {
-          if (!(cur[ds] < Infinity)) continue;
-          const prevChoices = curChoices[ds];
-          // 选项 1：无码或不限次数的优惠码（内含最优选择）
-          const baseCost = cur[ds] + opts.baseEv.total;
-          if (baseCost < nxt[ds] - 1e-9) {
-            nxt[ds] = baseCost;
-            const arr = prevChoices.slice();
-            arr.push({ ev: opts.baseEv, code: opts.baseEv.code || null });
-            nxtChoices[ds] = arr;
-          }
-          // 选项 2：受使用次数限制的优惠码
-          for (const lo of opts.limited) {
-            if (!limitDimCanUse(ds, dims, lo.dimIndex)) continue;
-            const nds = ds + lo.stride;
-            const c = cur[ds] + lo.ev.total;
-            if (c < nxt[nds] - 1e-9) {
-              nxt[nds] = c;
-              const arr = prevChoices.slice();
-              arr.push({ ev: lo.ev, code: lo.code });
-              nxtChoices[nds] = arr;
-            }
-          }
-        }
-        cur = nxt;
-        curChoices = nxtChoices;
-      }
-      let bestDs = 0;
-      let bestCost = Infinity;
-      for (let ds = 0; ds < S; ds++) {
-        if (cur[ds] < bestCost - 1e-12) {
-          bestCost = cur[ds];
-          bestDs = ds;
-        }
-      }
-      return { cost: bestCost, choices: curChoices[bestDs] || [] };
-    };
-
-    const basePrice = items.map((it) => it.baseUnit);
-    const listPrice = items.map((it) => (it.listUnit > 0 ? it.listUnit : it.baseUnit));
-    const capBase = subModel.isCN ? subModel.taxFreeMax * (1 + subModel.taxRate) : subModel.taxFreeMax;
-    const minShipList = subModel.freeShippingMin;
-
-    function ffd(mode, cap, seed) {
-      const rng = seed ? mulberry32(seed) : null;
-      const idx = Array.from({ length: U }, (_, i) => i);
-      if (mode === 'list') idx.sort((a, b) => listPrice[units[b]] - listPrice[units[a]]);
-      else if (mode === 'base') idx.sort((a, b) => basePrice[units[b]] - basePrice[units[a]]);
-      else {
-        for (let i = U - 1; i > 0; i--) {
-          const j = Math.floor(rng() * (i + 1));
-          [idx[i], idx[j]] = [idx[j], idx[i]];
-        }
-        idx.sort((a, b) => basePrice[units[b]] - basePrice[units[a]] + (rng() - 0.5) * 20);
-      }
-      const orders = [];
-      const sums = [];
-      for (const ui of idx) {
-        const it = units[ui];
-        const w = basePrice[it];
-        const lw = listPrice[it];
-        let bestOi = -1;
-        let bestScore = Infinity;
-        for (let oi = 0; oi < orders.length; oi++) {
-          if (sums[oi] + w <= cap + 1e-9) {
-            const beforeGap = Math.max(0, minShipList - orders[oi].listSum);
-            const afterGap = Math.max(0, minShipList - (orders[oi].listSum + lw));
-            const score = ((sums[oi] + w) / cap) * 10 - (beforeGap - afterGap) * 0.05;
-            if (score < bestScore) { bestScore = score; bestOi = oi; }
-          }
-        }
-        if (bestOi >= 0) {
-          orders[bestOi].units.push(ui);
-          sums[bestOi] += w;
-          orders[bestOi].listSum += lw;
-        } else {
-          orders.push({ units: [ui], listSum: lw });
-          sums.push(w);
-        }
-      }
-      return orders.map((o) => o.units);
-    }
-
-    // 真实成本贪心插入起点：逐件选「加入现有单 / 新建单」中真实总价增量最小的方案（含码/税/运费）
-    const unitIdsByItem = Array.from({ length: n }, () => []);
-    for (let ui = 0; ui < U; ui++) unitIdsByItem[units[ui]].push(ui);
-    const unitsOfCounts = (counts) => {
-      const out = [];
-      for (let i = 0; i < n; i++) {
-        for (let k = 0; k < counts[i]; k++) out.push(unitIdsByItem[i][k]);
-      }
-      return out;
-    };
-    const greedyStart = heuristicOrderIndices(subModel, q, strides)
-      .map((counts) => unitsOfCounts(counts))
-      .filter((u) => u.length);
-
-    const startSolutions = [
-      ffd('base', capBase, 0),
-      ffd('list', capBase, 0),
-      ffd('random', capBase, 12345),
-      ffd('random', capBase, 67890),
-      ffd('random', capBase, 24680),
-      ffd('random', capBase, 13579),
-      greedyStart,
-      // 整单方案也作为一个起点，保证启发式结果不会比整单更差
-      [Array.from({ length: U }, (_, i) => i)],
-    ].filter((s) => s && s.length);
-
-    // 用户要求质量优先：给大购物车更充分的搜索时间（数秒级，不影响前面的优惠码实测）
-    const totalBudgetMs = U <= 12 ? 1800 : (U <= 26 ? 5000 : 7000);
-    // 同时设最少迭代次数：保证在快机器上不会因时间片过短而错过更优拆法（质量优先）
-    const minIterations = U <= 12 ? 8000 : (U <= 26 ? 5000 : 2500);
-    const searchStart = Date.now();
-
-    function anneal(initial, budgetMs, seed) {
-      const rng = mulberry32(seed);
-      let sol = initial.map((o) => o.slice()).filter((o) => o.length);
-      let cur = solveAssignment(sol);
-      let best = cloneSol(sol);
-      let bestCost = cur.cost;
-      const t0 = Date.now();
-      const tEnd = t0 + budgetMs;
-      const T0 = Math.max(6, cur.cost * 0.025);
-      const T1 = 0.3;
-      let iter = 0;
-      while (true) {
-        if ((iter & 63) === 0 && Date.now() > tEnd && iter >= minIterations) break;
-        iter += 1;
-        if (!sol.length) break;
-        const elapsedFrac = Math.max(0, (Date.now() - t0) / budgetMs);
-        // 两次升降温循环：中途回到高温，帮助跳出「把多件塞进一个大单」等局部最优
-        const frac = elapsedFrac >= 1 ? 1 : (elapsedFrac * 2) % 1;
-        const T = T0 * Math.pow(T1 / T0, frac);
-        const r = rng();
-        const cand = cloneSol(sol);
-        let valid = false;
-        if (r < 0.34) {
-          // 移动一件商品到另一个订单或新订单
-          const a = Math.floor(rng() * cand.length);
-          if (cand[a].length > 1) {
-            const idx = Math.floor(rng() * cand[a].length);
-            const ui = cand[a][idx];
-            const dest = Math.floor(rng() * (cand.length + 1));
-            if (dest !== a) {
-              if (dest < cand.length) {
-                cand[a].splice(idx, 1);
-                cand[dest].push(ui);
-                valid = true;
-              } else {
-                cand[a].splice(idx, 1);
-                cand.push([ui]);
-                valid = true;
-              }
-            }
-          }
-        } else if (r < 0.64) {
-          // 交换两个订单里的商品
-          if (cand.length >= 2) {
-            const a = Math.floor(rng() * cand.length);
-            const b = Math.floor(rng() * cand.length);
-            if (a !== b && cand[a].length && cand[b].length) {
-              const ia = Math.floor(rng() * cand[a].length);
-              const ib = Math.floor(rng() * cand[b].length);
-              if (units[cand[a][ia]] !== units[cand[b][ib]]) {
-                const tmp = cand[a][ia];
-                cand[a][ia] = cand[b][ib];
-                cand[b][ib] = tmp;
-                valid = true;
-              }
-            }
-          }
-        } else if (r < 0.79) {
-          // 把一个订单拆成两个
-          const a = Math.floor(rng() * cand.length);
-          if (cand[a] && cand[a].length >= 2) {
-            const arr = cand[a].slice();
-            let p1;
-            let p2;
-            if (rng() < 0.5) {
-              arr.sort((x, y) => listPrice[units[y]] - listPrice[units[x]]);
-              const k = 1 + Math.floor(rng() * (arr.length - 1));
-              p1 = arr.slice(0, k);
-              p2 = arr.slice(k);
-            } else {
-              p1 = [];
-              p2 = [];
-              for (const x of arr) (rng() < 0.5 ? p1 : p2).push(x);
-            }
-            if (p1.length && p2.length) {
-              cand[a] = p1;
-              cand.push(p2);
-              valid = true;
-            }
-          }
-        } else if (r < 0.9) {
-          // 合并两个订单
-          if (cand.length >= 2) {
-            const a = Math.floor(rng() * cand.length);
-            const b = Math.floor(rng() * cand.length);
-            if (a !== b) {
-              cand[a] = cand[a].concat(cand[b]);
-              cand.splice(b, 1);
-              valid = true;
-            }
-          }
-        } else {
-          // 同款商品归拢到同一订单（方便凑数量/品牌门槛）
-          if (cand.length >= 2) {
-            const a = Math.floor(rng() * cand.length);
-            if (cand[a].length) {
-              const ui = cand[a][Math.floor(rng() * cand[a].length)];
-              const it = units[ui];
-              const moving = cand[a].filter((x) => units[x] === it);
-              const remain = cand[a].filter((x) => units[x] !== it);
-              if (remain.length) {
-                const b = Math.floor(rng() * cand.length);
-                if (a !== b) {
-                  cand[a] = remain;
-                  cand[b] = cand[b].concat(moving);
-                  valid = true;
-                }
-              }
-            }
-          }
-        }
-        if (!valid) continue;
-        const res = solveAssignment(cand);
-        const delta = res.cost - cur.cost;
-        if (delta < 0 || rng() < Math.exp(-delta / T)) {
-          sol = cand;
-          cur = res;
-          if (res.cost < bestCost - 1e-9) {
-            bestCost = res.cost;
-            best = cloneSol(sol);
-          }
-        }
-      }
-      return { orders: best, cost: bestCost };
-    }
-
-    const ranked = startSolutions
-      .map((sol) => ({ sol, cost: solveAssignment(sol).cost }))
-      .sort((a, b) => a.cost - b.cost);
-    let bestSol = cloneSol(ranked[0].sol);
-    let bestCost = ranked[0].cost;
-    let bestAssign = solveAssignment(bestSol);
-    const runInputs = ranked.slice(0, Math.min(3, ranked.length)).map((r) => r.sol);
-    // 额外一次随机划分起点，增加跳出局部最优的概率
-    {
-      const rng = mulberry32(424242);
-      const idx = Array.from({ length: U }, (_, i) => i);
-      for (let i = U - 1; i > 0; i--) {
-        const j = Math.floor(rng() * (i + 1));
-        [idx[i], idx[j]] = [idx[j], idx[i]];
-      }
-      const groupCount = Math.max(2, Math.min(U, 2 + Math.floor(rng() * 3)));
-      const groups = Array.from({ length: groupCount }, () => []);
-      idx.forEach((ui, k) => groups[k % groupCount].push(ui));
-      const randSol = groups.filter((g) => g.length);
-      if (randSol.length) runInputs.push(randSol);
-    }
-    const runCount = runInputs.length;
-    const perBudget = Math.max(200, Math.floor(totalBudgetMs * 0.68 / runCount));
-    for (let si = 0; si < runCount; si++) {
-      const res = anneal(runInputs[si], perBudget, 20261218 + si * 977);
-      if (res.cost < bestCost - 1e-9) {
-        bestCost = res.cost;
-        bestSol = res.orders;
-        bestAssign = solveAssignment(bestSol);
-      }
-    }
-
-    // 确定性局部打磨（同样用精确分配成本评估）：单件移动 / 合并 / 交换 / 拆出一件
-    const polishEnd = Math.max(Date.now() + 180, searchStart + totalBudgetMs);
-    const tryCandidate = (cand) => {
-      if (!cand.length || cand.some((o) => !o.length)) return false;
-      const as = solveAssignment(cand);
-      if (as.cost < bestCost - 1e-6) {
-        bestCost = as.cost;
-        bestSol = cand;
-        bestAssign = as;
-        return true;
-      }
-      return false;
-    };
-    let improved = true;
-    while (improved && Date.now() < polishEnd) {
-      improved = false;
-      // 1) 单件移动到其它订单或新订单
-      outerMove:
-      for (let a = 0; a < bestSol.length; a++) {
-        if (bestSol[a].length <= 1) continue;
-        for (let i = 0; i < bestSol[a].length; i++) {
-          const ui = bestSol[a][i];
-          for (let b = 0; b < bestSol.length; b++) {
-            if (b === a) continue;
-            const cand = cloneSol(bestSol);
-            cand[a].splice(i, 1);
-            cand[b].push(ui);
-            if (tryCandidate(cand)) { improved = true; break outerMove; }
-          }
-          const cand = cloneSol(bestSol);
-          cand[a].splice(i, 1);
-          cand.push([ui]);
-          if (tryCandidate(cand)) { improved = true; break outerMove; }
-        }
-      }
-      if (improved) continue;
-      // 2) 合并订单
-      outerMerge:
-      for (let a = 0; a < bestSol.length; a++) {
-        for (let b = a + 1; b < bestSol.length; b++) {
-          const cand = cloneSol(bestSol);
-          cand[a] = cand[a].concat(cand[b]);
-          cand.splice(b, 1);
-          if (tryCandidate(cand)) { improved = true; break outerMerge; }
-        }
-      }
-      if (improved) continue;
-      // 3) 交换两单中的各一件商品
-      outerSwap:
-      for (let a = 0; a < bestSol.length; a++) {
-        for (let b = a + 1; b < bestSol.length; b++) {
-          for (let i = 0; i < bestSol[a].length; i++) {
-            for (let j = 0; j < bestSol[b].length; j++) {
-              if (units[bestSol[a][i]] === units[bestSol[b][j]]) continue;
-              const cand = cloneSol(bestSol);
-              const tmp = cand[a][i];
-              cand[a][i] = cand[b][j];
-              cand[b][j] = tmp;
-              if (tryCandidate(cand)) { improved = true; break outerSwap; }
-            }
-          }
-        }
-      }
-      if (improved) continue;
-      // 4) 从一个订单拆出一件商品单独成单
-      outerSplit:
-      for (let a = 0; a < bestSol.length; a++) {
-        if (bestSol[a].length < 2) continue;
-        for (let i = 0; i < bestSol[a].length; i++) {
-          const ui = bestSol[a][i];
-          const cand = cloneSol(bestSol);
-          cand[a].splice(i, 1);
-          cand.push([ui]);
-          if (tryCandidate(cand)) { improved = true; break outerSplit; }
-        }
-      }
-    }
-
-    const finalAssign = solveAssignment(bestSol);
-    const assign = finalAssign.choices ? finalAssign : bestAssign;
-    const results = [];
-    for (let j = 0; j < bestSol.length; j++) {
-      if (!bestSol[j].length) continue;
-      const counts = countsOfUnits(bestSol[j]);
-      const ch = assign.choices && assign.choices[j] ? assign.choices[j] : null;
-      const ev = ch && ch.ev ? ch.ev : getOptions(counts).baseEv;
-      results.push({ counts, ev });
-    }
-    return results;
+    return out;
   }
+
 
   const MAX_LIMIT_DIM_COUNT = 20000;
   function buildLimitDims(model) {
@@ -3300,7 +4501,7 @@
     const encF64 = (v) => { const a = new Uint8Array(8); new DataView(a.buffer).setFloat64(0, Number(v), true); return a; };
     const encBytes = (arr) => { const a = new Uint8Array(arr.length); for (let i = 0; i < arr.length; i++) a[i] = arr[i] & 255; return a; };
     push(encBytes([0x49, 0x48, 0x4f, 0x50, 0x54, 0x30, 0x30, 0x31])); // IHOPT001
-    push(encU32(1));
+    push(encU32(2)); // 协议 v2：尾部追加每码 fixedOffMinor/capMinor
     const curCode = String(state.currencyCode || model.currencyCode || '').toUpperCase();
     const decimals = ZERO_DECIMAL_CURRENCIES.has(curCode) ? 0 : 2;
     push(encBytes([model.isCN ? 1 : 0, decimals, 0, 0]));
@@ -3342,6 +4543,12 @@
         push(encF64(v));
       }
     }
+    // 协议 v2 扩展尾：每 profile 两个 u32（fixedOffMinor, capMinor）
+    const minorScale = decimals === 0 ? 1 : 100;
+    for (const p of profiles) {
+      push(encU32(Math.max(0, Math.round((Number(p.fixedOff) || 0) * minorScale))));
+      push(encU32(Math.max(0, Math.round((Number(p.capAmount) || 0) * minorScale))));
+    }
     const out = new Uint8Array(total);
     let off = 0;
     for (const c of chunks) { out.set(c, off); off += c.length; }
@@ -3378,68 +4585,152 @@
     if (pos !== bytes.byteLength) throw new Error('优化核心返回数据长度不符');
     return { exact, orders, total };
   }
-  async function optimizePartitionWithCore(model) {
-    if (!model || !model.isCN) return null;
-    if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return null;
-    let resp = null;
-    try {
-      const b64 = bytesToBase64(encodeModelBinary(model));
-      resp = await new Promise((resolve) => {
-        let settled = false;
-        let timer = null;
-        const done = (v) => { if (!settled) { settled = true; if (timer) clearTimeout(timer); resolve(v); } };
-        timer = setTimeout(() => done({ ok: false, error: 'timeout' }), 20000);
+  // 内容脚本隔离世界本地 WASM（扩展 CSP 含 wasm-unsafe-eval，不受页面严格 CSP 影响；配合最小 WER 拉取字节）
+  let contentWasmExports = null;
+  let contentWasmInitPromise = null;
+  let contentWasmQueue = Promise.resolve();
+
+  async function getContentWasmCore(forceReload = false) {
+    if (forceReload) { contentWasmExports = null; contentWasmInitPromise = null; }
+    if (contentWasmExports) return contentWasmExports;
+    if (typeof WebAssembly === 'undefined' || typeof fetch !== 'function') return null;
+    if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.getURL !== 'function') return null;
+    if (!contentWasmInitPromise) {
+      contentWasmInitPromise = (async () => {
         try {
-          chrome.runtime.sendMessage({ type: 'optimizeModel', binary: b64 }, (r) => {
-            try {
-              if (chrome.runtime.lastError) {
-                done({ ok: false, error: String(chrome.runtime.lastError.message || chrome.runtime.lastError) });
-                return;
-              }
-            } catch {}
-            done(r || { ok: false, error: 'empty response' });
-          });
-        } catch (err) {
-          done({ ok: false, error: String((err && err.message) || err) });
+          const url = chrome.runtime.getURL('optimizer_core.wasm');
+          const resp = await fetch(url, { cache: 'force-cache' });
+          if (!resp || !resp.ok) return null;
+          const buf = await resp.arrayBuffer();
+          const { instance } = await WebAssembly.instantiate(buf, {});
+          if (!instance || !instance.exports || typeof instance.exports.solve !== 'function' || !instance.exports.memory) return null;
+          contentWasmExports = instance.exports;
+          return contentWasmExports;
+        } catch {
+          contentWasmInitPromise = null;
+          return null;
         }
-      });
-    } catch { return null; }
-    if (!resp || !resp.ok || typeof resp.binary !== 'string') return null;
+      })();
+    }
+    return contentWasmInitPromise;
+  }
+
+  async function runContentWasmLocal(inputBytes) {
+    const ex = await getContentWasmCore();
+    if (!ex) return null;
+    const task = async () => {
+      try {
+        const ptr = ex.alloc(inputBytes.length);
+        try {
+          new Uint8Array(ex.memory.buffer, ptr, inputBytes.length).set(inputBytes);
+          ex.solve(ptr, inputBytes.length);
+        } finally {
+          try { ex.dealloc(ptr, inputBytes.length); } catch {}
+        }
+        const outPtr = ex.result_ptr();
+        const outLen = ex.result_len();
+        if (!outPtr || !outLen || outLen > 64 * 1024 * 1024) return null;
+        return new Uint8Array(ex.memory.buffer, outPtr, outLen).slice();
+      } catch (err) {
+        contentWasmExports = null;
+        contentWasmInitPromise = null;
+        return null;
+      }
+    };
+    const run = contentWasmQueue.then(task, task);
+    contentWasmQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async function optimizePartitionWithCore(model) {
+    if (!model || !model.isCN || !Array.isArray(model.items) || !model.items.length) return null;
+    const items = model.items;
+    const n = items.length;
+    let inputBytes = null;
+    try { inputBytes = encodeModelBinary(model); } catch { return null; }
+
+    let rawBytes = null;
     try {
-      const decoded = decodePlanBinary(base64ToBytes(resp.binary), model.items.length);
-      const items = model.items;
-      const n = items.length;
-      if (!n || !Array.isArray(decoded.orders) || decoded.orders.length === 0) return null;
+      const localOut = await runContentWasmLocal(inputBytes);
+      if (localOut && localOut.length) rawBytes = localOut;
+    } catch {}
+
+    if (!rawBytes) {
+      if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return null;
+      let resp = null;
+      try {
+        const b64 = bytesToBase64(inputBytes);
+        resp = await new Promise((resolve) => {
+          let settled = false;
+          let timer = null;
+          const done = (v) => { if (!settled) { settled = true; if (timer) clearTimeout(timer); resolve(v); } };
+          timer = setTimeout(() => done({ ok: false, error: 'timeout' }), 20000);
+          try {
+            chrome.runtime.sendMessage({ type: 'optimizeModel', binary: b64 }, (r) => {
+              try {
+                if (chrome.runtime.lastError) {
+                  done({ ok: false, error: String(chrome.runtime.lastError.message || chrome.runtime.lastError) });
+                  return;
+                }
+              } catch {}
+              done(r || { ok: false, error: 'empty response' });
+            });
+          } catch (err) {
+            done({ ok: false, error: String((err && err.message) || err) });
+          }
+        });
+      } catch { return null; }
+      if (!resp || !resp.ok || typeof resp.binary !== 'string') return null;
+      try { rawBytes = base64ToBytes(resp.binary); } catch { return null; }
+    }
+
+    try {
+      const decoded = decodePlanBinary(rawBytes, n);
+      if (!Array.isArray(decoded.orders) || decoded.orders.length === 0) return null;
       const sums = new Array(n).fill(0);
       const orders = [];
       for (const o of decoded.orders) {
-        if (!o.counts || o.counts.length !== n) return null;
+        if (!o || !o.counts || o.counts.length !== n) return null;
         if (!o.counts.some((v) => Number.isInteger(v) && v > 0)) return null;
-        let profP = null;
-        if (o.profileIndex >= 0) {
-          profP = model.profiles[o.profileIndex];
-          if (!profP) return null;
+        for (let i = 0; i < n; i++) {
+          const k = o.counts[i];
+          if (!Number.isInteger(k) || k < 0) return null;
+          sums[i] += k;
         }
-        for (let i = 0; i < n; i++) sums[i] += o.counts[i];
-        const ev = profP ? evaluateOrder(o.counts, model, [profP]) : evaluateOrder(o.counts, model, []);
-        if (!Number.isFinite(ev.total) || Math.abs(ev.total - o.total) > 0.011) return null;
+        const pidx = Number(o.profileIndex);
+        if (!Number.isInteger(pidx) || pidx < -1 || pidx >= model.profiles.length) return null;
+        const profP = pidx >= 0 ? model.profiles[pidx] : null;
+        if (pidx >= 0 && !profP) return null;
+        // 严格按该单声明的具体码计价核验：绝不允许静默换码或回退无码后冒充成功
+        const ev = evaluateOrder(o.counts, model, profP ? [profP] : []);
+        const expectedCode = profP ? profP.code : null;
+        if (ev.feasible === false || (ev.code || null) !== expectedCode) return null;
+        if (!Number.isFinite(ev.total) || !Number.isFinite(Number(o.total)) || Math.abs(ev.total - Number(o.total)) > 0.005) return null;
         orders.push(buildOrderObject(model, items, o.counts, ev));
       }
       for (let i = 0; i < n; i++) if (sums[i] !== items[i].qty) return null;
-      // 防御性校验：核验首单码共享名额与限 N 单约束，任何异常都回退 JS 求解器
+
+      // 核验首单码共享名额（按首单属性聚合计 1）与各码/限次 profile 使用次数约束
       let firstOrderUsed = 0;
       const codeUsage = new Map();
+      const profUsage = new Array(model.profiles.length).fill(0);
       for (const o of orders) {
         if (!o.code) continue;
-        const prof = model.profiles.find((p) => p.code === o.code);
-        if (!prof) return null;
+        const idx = model.profiles.findIndex((p) => p.code === o.code);
+        if (idx < 0) return null;
+        profUsage[idx] += 1;
+        const prof = model.profiles[idx];
         if (prof.firstOrderOnly) firstOrderUsed += 1;
-        if (prof.maxUses > 0) codeUsage.set(prof.code, (codeUsage.get(prof.code) || 0) + 1);
+        codeUsage.set(prof.code, (codeUsage.get(prof.code) || 0) + 1);
       }
       if (firstOrderUsed > 1) return null;
-      for (const p of model.profiles) {
+      for (let i = 0; i < model.profiles.length; i++) {
+        const p = model.profiles[i];
+        if (p.firstOrderOnly && firstOrderUsed > 1) return null;
         if (p.maxUses > 0 && (codeUsage.get(p.code) || 0) > p.maxUses) return null;
+        if (p.maxUses > 0 && profUsage[i] > p.maxUses) return null;
       }
+
       orders.sort((a, b) => b.listSubtotal - a.listSubtotal || b.total - a.total);
       const totalPay = moneyRound(orders.reduce((s, o) => s + o.total, 0));
       if (Math.abs(totalPay - decoded.total) > 0.011) return null;
@@ -3454,7 +4745,32 @@
         savingsVsSingle: single ? moneyRound(single.total - totalPay) : 0,
         exact: !!decoded.exact,
       };
-    } catch { return null; }
+    } catch {
+      return null;
+    }
+  }
+
+
+  // JS 等价回退：与 Rust/WASM 同一整数计价、容量组 MCMF 和精确锚点记忆化 DP 引擎。
+  // 回退预算受固定工作量与状态数约束（不依赖墙钟，保证相同输入输出确定性可复现）。
+  const JS_FALLBACK_SOLVER_OPTS = {
+    exactMaxUnits: 80,
+    exactMaxStates: 130_000,
+    maxCompleted: 350_000,
+    maxLeafOps: 30_000_000,
+    maxNewSum: 1_000_000,
+    maxPairs: 200_000_000,
+  };
+
+  function solveWithJsEngine(model) {
+    const curCode = model && model.currencyCode ? String(model.currencyCode).toUpperCase() : String(state.currencyCode || '').toUpperCase();
+    const decimals = ZERO_DECIMAL_CURRENCIES.has(curCode) ? 0 : 2;
+    const solver = SOLVER_ENGINE.createSolver(model, {
+      decimals,
+      brandCodes: Array.from(CN_BRAND_PROMO_BRANDS),
+      ...JS_FALLBACK_SOLVER_OPTS,
+    });
+    return solver.solveAll({ effortScale: 1 });
   }
 
   function optimizePartition(model) {
@@ -3471,221 +4787,50 @@
     }
     if (!activeItems.length) return { orders: [], total: 0, single: null, leftover, exact: true };
     const subModel = { ...model, items: activeItems };
-    const q = activeItems.map((it) => it.qty);
-    const radices = q.map((v) => v + 1);
-    const strides = [];
-    let stateCount = 1;
-    for (let i = 0; i < activeItems.length; i++) {
-      strides[i] = stateCount;
-      stateCount *= radices[i];
+    const t0 = Date.now();
+    const res = solveWithJsEngine(subModel);
+    const orders = [];
+    for (let j = 0; j < res.ordersFull.length; j++) {
+      const counts = res.ordersFull[j];
+      if (!counts || !counts.some((k) => k > 0)) continue;
+      const pidx = res.chosenProf[j];
+      const profP = pidx >= 0 ? subModel.profiles[pidx] : null;
+      const ev = evaluateOrder(counts, subModel, profP ? [profP] : []);
+      orders.push(buildOrderObject(subModel, activeItems, counts, ev));
     }
-    let pairCount = 1;
-    for (const qi of q) pairCount *= ((qi + 1) * (qi + 2)) / 2;
-
-    const limitInfo = buildLimitDims(model);
-    const limitedProfiles = model.profiles.filter((p) => limitInfo.dimOfCode.has(p.code));
-    const unlimitedProfiles = model.profiles.filter((p) => !limitInfo.dimOfCode.has(p.code));
-
-    const countsFromIdx = (idx) => {
-      const c = new Array(activeItems.length);
-      for (let i = 0; i < activeItems.length; i++) c[i] = Math.floor(idx / strides[i]) % radices[i];
-      return c;
-    };
-    const optionCache = new Map();
-    const getOrderOptions = (idx, counts) => {
-      let opt = optionCache.get(idx);
-      if (opt) return opt;
-      const cs = counts || countsFromIdx(idx);
-      // 不限次数可用的码（或无码）中的最优选择
-      const baseEval = evaluateOrder(cs, subModel, unlimitedProfiles);
-      const limited = [];
-      for (const p of limitedProfiles) {
-        const ev = evaluateOrder(cs, subModel, [p]);
-        if (ev.code === p.code && ev.feasible) limited.push({ code: p.code, ev });
-      }
-      opt = { baseEval, limited };
-      optionCache.set(idx, opt);
-      return opt;
-    };
-
-    const fullCounts = q.slice();
-    const fullIdx = stateCount - 1;
-    const singleEval = evaluateOrder(fullCounts, subModel);
-    const totalUnits = q.reduce((s, v) => s + v, 0);
-
-    let orderSelections = null; // [{ idx, code: null | string }]
-    const combinedStates = stateCount * limitInfo.dimCount;
-    // 质量优先：状态空间允许时坚持全局精确 DP（约 16 个独立商品以内可在数秒内求数学最优），
-    // 超过规模、总件数过深（递归深度保护）或状态数超出安全整数范围时退回多起点模拟退火 + 精确码分配启发式。
-    const canExact = stateCount <= 70000 && pairCount <= 50000000 && combinedStates <= 1000000 && totalUnits <= 800;
-
-    if (canExact) {
-      let memo = null, choiceSub = null, choiceCode = null;
-      try {
-      memo = new Array(combinedStates).fill(null);
-      choiceSub = new Array(combinedStates).fill(0);
-      choiceCode = new Array(combinedStates).fill(null);
-      memo[0] = 0;
-      const solve = (stateIdx, dimState) => {
-        const comb = stateIdx + stateCount * dimState;
-        const cached = memo[comb];
-        if (cached !== null) return cached;
-        const counts = countsFromIdx(stateIdx);
-        let first = -1;
-        for (let i = 0; i < activeItems.length; i++) {
-          if (counts[i] > 0) { first = i; break; }
-        }
-        if (first < 0) { memo[comb] = 0; return 0; }
-        let bestCost = Infinity;
-        let bestSub = 0;
-        let bestCode = null;
-        const subCounts = new Array(activeItems.length).fill(0);
-        const rec = (pos, subIdx) => {
-          if (pos === activeItems.length) {
-            if (subIdx === 0) return;
-            const opts = getOrderOptions(subIdx, subCounts);
-            const nextState = stateIdx - subIdx;
-            // 1) 无码 / 不限次数的优惠码
-            if (opts.baseEval.feasible) {
-              const rest = solve(nextState, dimState);
-              if (Number.isFinite(rest)) {
-                const cost = opts.baseEval.total + rest + 1e-7;
-                if (cost < bestCost - 1e-9) {
-                  bestCost = cost;
-                  bestSub = subIdx;
-                  bestCode = null;
-                }
-              }
-            }
-            // 2) 受使用次数限制的码（首单码 / 限 N 单码）
-            for (const lo of opts.limited) {
-              const info = limitInfo.dimOfCode.get(lo.code);
-              if (!info) continue;
-              if (!limitDimCanUse(dimState, limitInfo.dims, info.dimIndex)) continue;
-              const newDim = dimState + limitInfo.dims[info.dimIndex].stride;
-              const rest = solve(nextState, newDim);
-              if (!Number.isFinite(rest)) continue;
-              const cost = lo.ev.total + rest + 1e-7;
-              if (cost < bestCost - 1e-9) {
-                bestCost = cost;
-                bestSub = subIdx;
-                bestCode = lo.code;
-              }
-            }
-            return;
-          }
-          const start = pos === first ? 1 : 0;
-          const max = counts[pos];
-          for (let a = start; a <= max; a++) {
-            subCounts[pos] = a;
-            rec(pos + 1, subIdx + a * strides[pos]);
-          }
-          subCounts[pos] = 0;
-        };
-        rec(first, 0);
-        if (bestSub === 0) {
-          memo[comb] = Infinity;
-          return Infinity;
-        }
-        memo[comb] = bestCost;
-        choiceSub[comb] = bestSub;
-        choiceCode[comb] = bestCode;
-        return bestCost;
-      };
-      const fullComb = fullIdx + stateCount * 0;
-      solve(fullIdx, 0);
-      if (Number.isFinite(memo[fullComb])) {
-        const sel = [];
-        let cur = fullIdx;
-        let dim = 0;
-        let guard = 0;
-        while (cur > 0 && guard < totalUnits + 2) {
-          const comb = cur + stateCount * dim;
-          const sub = choiceSub[comb];
-          if (!sub) break;
-          const code = choiceCode[comb];
-          sel.push({ idx: sub, code: code || null });
-          if (code) {
-            const info = limitInfo.dimOfCode.get(code);
-            if (info) dim += limitInfo.dims[info.dimIndex].stride;
-          }
-          cur -= sub;
-          guard += 1;
-        }
-        if (cur === 0) orderSelections = sel;
-      }
-      } catch {}
-    }
-
-    let usedFallback = false;
-    let heurOrders = null;
-    if (!orderSelections) {
-      usedFallback = true;
-      // 商品件数太多时的求解：多起点装箱 + 模拟退火 + 局部打磨；
-      // 求解器内部已对每单精确分配受限优惠码，返回 { counts, ev }
-      heurOrders = heuristicOptimizeOrders(subModel, q, strides, limitInfo);
-    }
-
-    const buildOrder = (counts, ev) => buildOrderObject(model, activeItems, counts, ev);
-
-    let orders = [];
-    if (usedFallback) {
-      for (const h of heurOrders || []) {
-        orders.push(buildOrder(h.counts, h.ev));
-      }
-    } else {
-      for (const sel of orderSelections) {
-        const counts = countsFromIdx(sel.idx);
-        const opts = getOrderOptions(sel.idx, counts);
-        let ev;
-        if (sel.code) {
-          const hit = opts.limited.find((x) => x.code === sel.code);
-          ev = hit ? hit.ev : opts.baseEval;
-        } else {
-          ev = opts.baseEval;
-        }
-        orders.push(buildOrder(counts, ev));
-      }
-    }
-    // 防御性校验：任何求解路径的结果都必须完整覆盖所有商品件数并满足首单码/限次约束
-    const validateOrders = (list) => {
-      if (!Array.isArray(list) || list.length === 0) return false;
-      const nItems = activeItems.length;
-      const sums = new Array(nItems).fill(0);
+    // 最终不变量核验：件数守恒 + maxUses + 首单共享约束；若极端不符则逐件独立兜底（绝不折叠整单冒充方案）
+    const ok = (() => {
+      if (!orders.length) return false;
+      const sums = new Array(activeItems.length).fill(0);
+      const usage = {};
       let firstUsed = 0;
-      const usage = new Map();
-      for (const o of list) {
-        if (!o || !Array.isArray(o.counts) || o.counts.length !== nItems) return false;
-        if (!o.counts.some((v) => Number.isInteger(v) && v > 0)) return false;
-        for (let i = 0; i < nItems; i++) {
-          const k = o.counts[i];
-          if (!Number.isInteger(k) || k < 0) return false;
-          sums[i] += k;
-        }
+      for (const o of orders) {
+        for (let i = 0; i < activeItems.length; i++) sums[i] += o.counts[i] || 0;
         if (o.code) {
-          const prof = (model.profiles || []).find((p) => p.code === o.code);
-          if (!prof) return false;
-          if (prof.firstOrderOnly) firstUsed += 1;
-          if (prof.maxUses > 0) usage.set(prof.code, (usage.get(prof.code) || 0) + 1);
+          usage[o.code] = (usage[o.code] || 0) + 1;
+          const p = subModel.profiles.find((x) => x.code === o.code);
+          if (p && p.firstOrderOnly) firstUsed++;
         }
       }
-      for (let i = 0; i < nItems; i++) if (sums[i] !== activeItems[i].qty) return false;
       if (firstUsed > 1) return false;
-      for (const p of model.profiles || []) {
-        if (p.maxUses > 0 && (usage.get(p.code) || 0) > p.maxUses) return false;
-      }
+      for (const p of subModel.profiles) if (p.maxUses > 0 && (usage[p.code] || 0) > p.maxUses) return false;
+      for (let i = 0; i < activeItems.length; i++) if (sums[i] !== activeItems[i].qty) return false;
       return true;
-    };
-    let planValidated = validateOrders(orders);
-    if (!planValidated) {
-      // 极端情况的兜底：整单方案保证不丢商品且总数可复现
-      const fallbackEval = evaluateOrder(q.slice(), subModel);
-      orders = [buildOrder(q.slice(), fallbackEval)];
-      usedFallback = true;
-      planValidated = validateOrders(orders);
+    })();
+    if (!ok) {
+      orders.length = 0;
+      for (let i = 0; i < activeItems.length; i++) {
+        for (let k = 0; k < activeItems[i].qty; k++) {
+          const c = new Array(activeItems.length).fill(0);
+          c[i] = 1;
+          const ev = evaluateOrder(c, subModel);
+          orders.push(buildOrderObject(subModel, activeItems, c, ev));
+        }
+      }
     }
     orders.sort((a, b) => b.listSubtotal - a.listSubtotal || b.total - a.total);
-    const totalPay = moneyRound(orders.reduce((sum, o) => sum + o.total, 0));
+    const totalPay = moneyRound(orders.reduce((s, o) => s + o.total, 0));
+    const singleEval = evaluateOrder(activeItems.map((it) => it.qty), subModel);
     const single = singleEval && singleEval.feasible ? { ...singleEval } : null;
     return {
       orders,
@@ -3693,9 +4838,11 @@
       single,
       leftover,
       savingsVsSingle: single ? moneyRound(single.total - totalPay) : 0,
-      exact: canExact && !usedFallback && planValidated,
+      exact: ok ? !!res.exact : false,
+      jsMs: Date.now() - t0,
     };
   }
+
 
   function scheduleEmptyRetry() {
     clearTimeout(emptyRetryTimer);
@@ -4694,80 +5841,122 @@ input {
   function renderOptimizerSection() {
     const opt = state.optimizer;
     const model = opt.model;
-    let body = '';
+    const scope = currentOptScope();
+    const ttlMin = CACHE_TTL_CHOICES.includes(Number(opt.cacheTtlMin)) ? Number(opt.cacheTtlMin) : DEFAULT_CACHE_TTL_MIN;
+    const scopeSelect = `
+      <label class="cm-opt-note" style="display:block;margin:4px 0;">实测范围：
+        <select data-field="optScope" data-focus-key="optScope" style="padding:3px 6px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;" ${opt.status === 'running' ? 'disabled' : ''}>
+          <option value="cn" ${scope === 'cn' ? 'selected' : ''}>中国区相关优惠码（约 30 个）</option>
+          <option value="all" ${scope === 'all' ? 'selected' : ''}>全区全部优惠码（约 60 个）</option>
+        </select>
+      </label>`;
+    const ttlSelect = `
+      <label class="cm-opt-note" style="display:inline-block;margin:4px 12px 4px 0;">缓存有效期：
+        <select data-field="optCacheTtl" data-focus-key="optCacheTtl" style="padding:3px 6px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
+          ${CACHE_TTL_CHOICES.map((m) => `<option value="${m}" ${m === ttlMin ? 'selected' : ''}>${m} 分钟${m === DEFAULT_CACHE_TTL_MIN ? '（默认）' : ''}</option>`).join('')}
+        </select>
+      </label>`;
+
+    const timeStr = (ts) => {
+      if (!ts) return '';
+      try { return new Date(Number(ts)).toLocaleTimeString('zh-CN', { hour12: false }); } catch { return new Date(Number(ts)).toISOString().slice(11, 19); }
+    };
+
+    let body = scopeSelect + `<div>${ttlSelect}</div>`;
+    body += `<p class="cm-opt-note" style="color:#475569;">打开面板/刷新页面只读未过期本地缓存（0 试码、不改码、不拆车）；需要实测请点击下方按钮。</p>`;
+
     if (opt.status === 'running') {
       const p = opt.progress || { done: 0, total: 0, code: '' };
       const pct = p.total > 0 ? Math.round((p.done / p.total) * 100) : 0;
-      body = `
+      body += `
         <div class="cm-opt-progress">
           <div class="cm-opt-bar"><div class="cm-opt-bar-fill" id="cm-opt-bar-fill" style="width:${pct}%"></div></div>
-          <p class="cm-opt-progress-text" id="cm-opt-progress">${p.total > 0 ? (p.done >= p.total ? esc(p.code || '正在计算最优方案…') : `正在检测优惠码 ${Math.min(p.done + 1, p.total)}/${p.total}：${esc(p.code)}`) : esc(p.code || '正在读取购物车并准备优惠码…')}</p>
+          <p class="cm-opt-progress-text" id="cm-opt-progress">${esc(p.code || '正在准备…')}</p>
+        </div>
+        <button class="cm-apply-btn" data-action="opt-cancel" style="margin:6px 0;background:#dc2626;color:#fff;border-color:transparent;">取消实测并恢复原优惠码</button>`;
+    } else {
+      const runBtns = `
+        <div style="display:flex;flex-wrap:wrap;gap:6px 14px;margin:4px 0 8px;">
+          <button class="cm-link-btn" data-action="reoptimize">智能匹配（优先用缓存，补缺失/过期码）</button>
+          <button class="cm-link-btn" data-action="opt-force">强制重测所选范围</button>
         </div>`;
-    } else if (opt.status === 'error' && opt.error) {
-      body = `<p class="cm-warning">⚠ ${esc(opt.error)}</p>
-        <button class="cm-link-btn" data-action="reoptimize">重试优化</button>`;
-    } else if (opt.status === 'done' && model) {
-      const tierText = (p) => {
-        if (!Array.isArray(p.tiers) || p.tiers.length === 0) return '';
-        const parts = p.tiers.filter((t) => t.pct != null).map((t) => (t.min > 0 ? `满 ${formatMoney(t.min)} 享 ${t.pct}%` : `${t.pct}% 无门槛`));
-        return parts.length ? `；分档：${parts.join(' / ')}` : '';
-      };
-      const validChips = model.profiles.map((p) => {
-        const net = p.netDiscount != null ? p.netDiscount : moneyRound(p.totalBase - p.totalWith);
-        const title = `${p.code}：相对券前价净省 ${formatMoney(net)}（官方折扣 ${formatMoney(p.totalDiscount)}）${tierText(p)}${p.summary ? `\n${p.summary}` : ''}`;
-        return `<span class="cm-code-chip cm-code-ok" title="${esc(title)}">${esc(p.code)} <b>-${esc(formatMoney(net))}</b></span>`;
-      }).join('');
-      const invalidChips = model.invalid.slice(0, 80).map((p) => {
-        const title = `${p.code}：${p.reason || '不可用'}${tierText(p)}`;
-        return `<span class="cm-code-chip cm-code-no" title="${esc(title)}">${esc(p.code)}</span>`;
-      }).join('');
-      const uncertain = model.invalid.filter((p) => /接口限流|未完成检测/.test(String(p.reason || '')));
-      const uncertainNote = uncertain.length > 0
-        ? `<p class="cm-warning">⚠ 有 ${uncertain.length} 个优惠码因接口限流/网络异常未完成检测（${uncertain.map((p) => esc(p.code)).slice(0, 8).join('、')}${uncertain.length > 8 ? ' 等' : ''}），当前方案可能漏掉可用码；请稍后点“重新优化”重试。</p>`
-        : '';
+      body += runBtns;
+
+      if (opt.error) {
+        body += `<p class="cm-warning">⚠ ${esc(opt.error)}</p>`;
+      }
+      if (opt.canceledNote) {
+        body += `<p class="cm-warning" style="color:#b45309;">${esc(opt.canceledNote)}</p>`;
+      }
+      if (opt.notice) {
+        body += `<p class="cm-opt-note" style="color:#0369a1;">${esc(opt.notice)}</p>`;
+      }
+
+      const ci = opt.cacheInfo;
+      if (ci && ci.hit && model) {
+        if (ci.offline) {
+          body += `<p class="cm-opt-note" style="color:#15803d;">✓ 命中未过期本地缓存：缓存保存于 ${esc(timeStr(ci.savedAt))}（约 ${ci.ageMin} 分钟前，TTL ${ttlMin} 分钟内有效，含 ${ci.probeCount} 个探针）。本次刷新/打开仅离线本地求解，未发送试码请求、未修改优惠码、未执行拆车。</p>`;
+        } else {
+          body += `<p class="cm-opt-note" style="color:#15803d;">✓ 缓存已更新（保存于 ${esc(timeStr(ci.savedAt))}，TTL ${ttlMin} 分钟）：本轮复用新鲜缓存 ${ci.reuseCount != null ? ci.reuseCount : 0} 码，当前方案共基于 ${opt.probes.length} 个探针。</p>`;
+        }
+      } else if (ci && !ci.hit) {
+        body += `<p class="cm-opt-note">${ci.hasEntry ? '本地缓存已过期或购物车价格/商品已变化，未自动实测。' : `当前范围暂无可用未过期缓存。`} 点击「智能匹配」或「强制重测」后开始实测。</p>`;
+      }
+
+      if (model && opt.probes.length) {
+        const tierText = (p) => {
+          if (!Array.isArray(p.tiers) || p.tiers.length === 0) return '';
+          const parts = p.tiers.filter((t) => t.pct != null).map((t) => (t.min > 0 ? `满 ${formatMoney(t.min)} 享 ${t.pct}%` : `${t.pct}% 无门槛`));
+          if (p.fixedOff > 0) parts.push(`固定减 ${formatMoney(p.fixedOff)}`);
+          if (p.capAmount > 0) parts.push(`封顶 ${formatMoney(p.capAmount)}`);
+          return parts.length ? `；规则：${parts.join(' / ')}` : '';
+        };
+        const validChips = model.profiles.map((p) => {
+          const net = p.netDiscount != null ? p.netDiscount : moneyRound(p.totalBase - p.totalWith);
+          const title = `${p.code}：相对券前价净省 ${formatMoney(net)}${tierText(p)}${p.summary ? `\n${p.summary}` : ''}`;
+          return `<span class="cm-code-chip cm-code-ok" title="${esc(title)}">${esc(p.code)} <b>-${esc(formatMoney(net))}</b></span>`;
+        }).join('');
+        const invalidChips = (model.invalid || []).slice(0, 80).map((p) => {
+          const title = `${p.code}：${p.reason || '不可用'}`;
+          return `<span class="cm-code-chip cm-code-no" title="${esc(title)}">${esc(p.code)}</span>`;
+        }).join('');
+        const src = opt.catalogSources || { offers: 0, beeherb: 0 };
+        const tested = model.profiles.length + (model.invalid || []).length;
+        const skipped = opt.skippedCodes || [];
+        const skipNote = skipped.length > 0 ? `；另有 ${skipped.length} 个码按地区说明仅限其它国家/地区（选「全区全部」可测）` : '';
+        const srcNote = `优惠码来源：iHerb 活动页 ${src.offers || 0} 个 + beeherb.ru ${src.beeherb || 0} 个${src.bundled ? '（内置快照）' : ''}；本次统计 ${tested} 个码`;
+        body += `
+          <p class="cm-opt-summary">当前方案基于 ${tested} 个优惠码探针：<strong>${model.profiles.length}</strong> 个可用，${(model.invalid || []).length} 个不可用（悬停查看原因）${esc(skipNote)}</p>
+          <p class="cm-opt-note">${esc(srcNote)}</p>
+          <div class="cm-code-chips">${validChips || '<span class="cm-opt-note">暂无可用优惠码</span>'}${invalidChips}</div>`;
+      } else if (opt.status !== 'idle') {
+        body += '<p class="cm-opt-note">尚未实测优惠码。选择范围后点击「智能匹配」（有缓存先复用）或「强制重测」。</p>';
+      }
+
       const customList = (state.customCodes || []).length > 0
         ? `<p class="cm-opt-note">自定义优惠码：${(state.customCodes || []).map((c) => esc(c)).join('、')}</p>`
         : '';
-      const src = state.optimizer.catalogSources || { offers: 0, beeherb: 0 };
-      const tested = model.profiles.length + model.invalid.length;
-      const fullCount = state.optimizer.fullCatalogCount || tested;
-      const skipped = state.optimizer.skippedCodes || [];
-      const allMode = !!state.optimizer.testAllCodes;
-      const srcNote = `优惠码来源：iHerb 活动页 ${src.offers || 0} 个 + beeherb.ru ${src.beeherb || 0} 个${src.bundled ? '（内置快照）' : ''} + 其它补充；共 ${fullCount} 个码`;
-      let skipNote = '';
-      if (skipped.length > 0) skipNote = `；另有 ${skipped.length} 个码按地区说明仅限其它国家/地区，已跳过检测`;
-      const toggleBtn = (skipped.length > 0 || allMode)
-        ? `<button class="cm-link-btn" data-action="toggle-all-codes">${allMode ? '只检测中国区相关码（更快）' : `检测全部 ${fullCount} 个优惠码（约 30~60 秒）`}</button>`
-        : '';
-      const reoptBtn = '<button class="cm-link-btn" data-action="reoptimize">重新优化（强制刷新优惠码列表）</button>';
-      body = `
-        <p class="cm-opt-summary">已实测 ${tested} 个优惠码：<strong>${model.profiles.length}</strong> 个可用，${model.invalid.length} 个不可用（悬停查看原因）${esc(skipNote)}</p>
-        <p class="cm-opt-note">${esc(srcNote)}</p>
-        ${uncertainNote}
-        ${toggleBtn}
-        ${reoptBtn}
-        <div class="cm-code-chips">${validChips || '<span class="cm-opt-note">当前购物车没有可用的优惠码</span>'}${invalidChips}</div>
+      body += `
         ${customList}
         <div class="cm-code-add">
-          <input type="text" id="cm-custom-code-input" data-focus-key="customCode" placeholder="手动添加优惠码，例如 NEW20" maxlength="20" autocomplete="off">
-          <button class="cm-link-btn" data-action="add-code">添加并检测</button>
+          <input type="text" id="cm-custom-code-input" data-focus-key="customCode" placeholder="添加自定义优惠码，例如 NEW20" maxlength="20" autocomplete="off">
+          <button class="cm-link-btn" data-action="add-code">添加（不自动实测）</button>
         </div>`;
-    } else if (opt.status === 'idle') {
-      body = '<p class="cm-opt-note">打开面板后将自动检测全部优惠码（约 60 个，首次约 30~60 秒，进度实时显示）并计算最优拆单方案。</p>';
     }
     const restoreWarn = opt.restoreFailed
-      ? '<p class="cm-warning">⚠ 未能恢复购物车原优惠码，请手动检查并重新应用原优惠码。</p>'
+      ? '<p class="cm-warning">⚠ 未能自动恢复购物车原优惠码，请手动检查并重新应用原优惠码。</p>'
       : '';
     return `
       <section class="cm-section">
         <div class="cm-section-head">
           <h2>优惠码优化</h2>
-          <p>自动尝试当前站点可用的优惠码，并结合免税、免邮与拆单一起计算总价最低的方案。</p>
+          <p>手动触发、范围可选、未过期缓存秒级离线回放、实测可随时取消并恢复原码。</p>
         </div>
         ${restoreWarn}
         ${body}
       </section>`;
   }
+
 
   function renderOrderCard(order, idx) {
     const opt = state.optimizer;
@@ -4845,7 +6034,7 @@ input {
         </div>
         <ul class="cm-cart-items">${rows}</ul>
         <div class="cm-breakdown">${breakdown.join('')}</div>
-        <button class="cm-apply-btn" data-action="apply" data-cart-idx="${idx}" ${busy ? 'disabled' : ''}>${isPending ? '应用中…' : (order.code ? `应用此拆分（用码 ${esc(order.code)}）` : '应用此拆分')}</button>
+        <button class="cm-apply-btn" data-action="apply" data-cart-idx="${idx}" ${busy || opt.dirty ? 'disabled' : ''}>${isPending ? '应用中…' : (order.code ? `应用此拆分（用码 ${esc(order.code)}）` : '应用此拆分')}</button>
         ${isError ? `<p class="cm-warning">⚠ ${esc(applying.error)}</p>` : ''}
       </div>`;
   }
@@ -4910,7 +6099,8 @@ input {
           <p>${summary}</p>
         </div>
         ${warningHtml}
-        <div class="cm-carts">${cards}</div>
+        ${opt.dirty ? '<p class="cm-warning" style="color:#b91c1c;font-weight:600;">⚠ 方案已过期标灰：购物车商品价格/数量或实测范围已变化，不可直接应用。请点击「智能匹配」或「强制重测」更新方案。</p>' : ''}
+        <div class="cm-carts" style="${opt.dirty ? 'opacity:0.5;filter:grayscale(0.85);' : ''}">${cards}</div>
       </section>`;
   }
 
@@ -5114,20 +6304,25 @@ input {
       renderUI();
     } else if (action === 'refresh') {
       state.lastScrapeSig = '';
-      state.optimizer.testedSig = '';
-      refreshCart(true, true);
+      refreshCart(true, false);
     } else if (action === 'reoptimize') {
-      // 用户手动点「重新优化」时强制重抓最新优惠码名单（活动页 + beeherb.ru）
-      runOptimizer(true, true);
+      // 手动「智能匹配」：优先复用未过期缓存，只补测缺失/过期码，可随时取消
+      runOptimizer({ scope: currentOptScope(), forceProbe: false, forceCatalog: false });
+    } else if (action === 'opt-force') {
+      // 手动「强制重测」：忽略缓存重新实测当前所选范围
+      runOptimizer({ scope: currentOptScope(), forceProbe: true, forceCatalog: true });
+    } else if (action === 'opt-cancel') {
+      cancelProbeRun();
     } else if (action === 'toggle-all-codes') {
-      state.optimizer.testAllCodes = !state.optimizer.testAllCodes;
-      state.optimizer.testedSig = '';
-      runOptimizer(true);
+      const nextScope = currentOptScope() === 'all' ? 'cn' : 'all';
+      state.optimizer.scope = nextScope;
+      state.optimizer.testAllCodes = nextScope === 'all';
+      tryOfflineCacheReplay(true);
     } else if (action === 'add-code') {
       addCustomCode();
     } else if (action === 'apply') {
       const idx = Number(target.getAttribute('data-cart-idx'));
-      if (Number.isInteger(idx)) applySplit(idx);
+      if (Number.isInteger(idx) && !state.optimizer.dirty) applySplit(idx);
     } else if (action === 'restore-parked') {
       restoreParked();
     } else if (action === 'dismiss-parked') {
@@ -5144,21 +6339,35 @@ input {
       await saveCustomCodes();
     }
     if (input) input.value = '';
-    state.optimizer.testedSig = '';
-    runOptimizer(true);
+    state.optimizer.notice = `已添加自定义码 ${value}（不会自动实测）。请点击「智能匹配」或「强制重测」后让它进入方案计算。`;
+    renderUI();
   }
 
   function onShadowInput(e) {
     const t = e.target;
     if (!t || typeof t.getAttribute !== 'function') return;
     const field = t.getAttribute('data-field');
+    const opt = state.optimizer;
+    if (field === 'optScope') {
+      const v = String(t.value || '').trim();
+      opt.scope = v === 'all' ? 'all' : 'cn';
+      opt.testAllCodes = opt.scope === 'all';
+      opt.notice = `已切换实测范围为「${opt.scope === 'all' ? '全区全部' : '中国区相关'}」（不会自动实测）；正在尝试回放该范围的未过期缓存…`;
+      tryOfflineCacheReplay(true).then(() => renderUI(), () => renderUI());
+      return;
+    }
+    if (field === 'optCacheTtl') {
+      const m = Number(t.value);
+      opt.cacheTtlMin = CACHE_TTL_CHOICES.includes(m) ? m : DEFAULT_CACHE_TTL_MIN;
+      tryOfflineCacheReplay(true).then(() => renderUI(), () => renderUI());
+      return;
+    }
     if (field !== 'taxFreeMax' && field !== 'freeShippingMin' && field !== 'shippingFee' && field !== 'brandPromoMin') return;
     if (String(t.value == null ? '' : t.value).trim() === '') return;
     const raw = Number(t.value);
     state.settings[field] = Number.isFinite(raw) && raw >= 0 ? raw : 0;
     if (state.settingsMap) state.settingsMap[state.currencyCode] = { ...state.settings };
     saveSettingsDebounced();
-    // 大购物车求解可能需要数秒：输入时防抖，避免每敲一个数字都重新求解卡住面板
     clearTimeout(settingsRecomputeTimer);
     settingsRecomputeTimer = setTimeout(() => {
       settingsRecomputeTimer = null;
@@ -5200,6 +6409,7 @@ input {
 
         shadow.addEventListener('click', onShadowClick);
         shadow.addEventListener('input', onShadowInput);
+        shadow.addEventListener('change', onShadowInput);
 
         state.pageCtx = detectPageContext();
         state.currencyCode = state.pageCtx.currencyCode || 'USD';
@@ -5225,6 +6435,10 @@ input {
   }
 
   function unmountOverlay() {
+    if (state.optimizer.status === 'running' && state.optimizer.abortController) {
+      state.optimizer.cancelRequested = true;
+      try { state.optimizer.abortController.abort(); } catch {}
+    }
     mountToken += 1;
     state.mounting = false;
     if (cartObserver) {
@@ -5345,6 +6559,26 @@ input {
         sendResponse({ ok: true, type: 'toggle-overlay', mounted });
         return true;
       }
+      if (msg && msg.type === 'optimize-with-scope') {
+        const scope = msg.scope === 'all' ? 'all' : 'cn';
+        const forceProbe = !!msg.forceProbe;
+        sendResponse({ ok: true, type: 'optimize-with-scope', accepted: true, scope, forceProbe });
+        (async () => {
+          try {
+            if (!state.mounted) {
+              mountOverlay();
+              for (let i = 0; i < 50 && (state.mounting || !state.mounted); i++) {
+                await new Promise((r) => setTimeout(r, 100));
+              }
+            }
+            await new Promise((r) => setTimeout(r, 300));
+            await runOptimizer({ scope, forceProbe, forceCatalog: forceProbe });
+          } catch (err) {
+            try { state.optimizer.error = String((err && err.message) || err); state.optimizer.status = 'error'; if (state.mounted) renderUI(); } catch {}
+          }
+        })();
+        return true;
+      }
     } catch (err) {
       try { sendResponse({ ok: false, error: String(err && err.message || err) }); } catch {}
       return true;
@@ -5432,6 +6666,29 @@ input {
       encodeModelBinary,
       decodePlanBinary,
       buildOrderObject,
+      PROBE_CACHE_KEY,
+      DEFAULT_CACHE_TTL_MIN,
+      CACHE_TTL_CHOICES,
+      cmCartFingerprint,
+      cmBuildCacheKey,
+      cmPruneProbe,
+      cmPruneBaseCart,
+      cmBuildEntry,
+      cmDiffProbes,
+      cmProbeFresh,
+      cmEntryFresh,
+      cmEvictLru,
+      cmMatchesBaseline,
+      cmTtlMs,
+      cmSelectCandidates,
+      cmByteSize,
+      cmNormalizeLineItems,
+      cancelProbeRun,
+      tryOfflineCacheReplay,
+      currentOptScope,
+      getContentWasmCore,
+      runContentWasmLocal,
+      sleepAbortable,
       bytesToBase64,
       base64ToBytes,
       parseTiersFromText,
