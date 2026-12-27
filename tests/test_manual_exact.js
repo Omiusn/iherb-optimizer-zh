@@ -214,7 +214,7 @@ function baseModel(items, profiles, settings = {}) {
     taxFreeMax: settings.taxFreeMax != null ? settings.taxFreeMax : 384,
     freeShippingMin: settings.freeShippingMin != null ? settings.freeShippingMin : 288,
     shippingFee: settings.shippingFee != null ? settings.shippingFee : 20,
-    brandPromoMin: settings.brandPromoMin != null ? settings.brandPromoMin : 140,
+    brandPromoMin: settings.brandPromoMin != null ? settings.brandPromoMin : 0,
     profiles, invalid: [], conditionals: [],
   };
 }
@@ -222,6 +222,7 @@ function mkIt(id, listUnit, baseUnit, qty, extra = {}) {
   return {
     id: 'p-' + id, pid: String(id), name: 'Item' + id, qty, listUnit, baseUnit,
     brandCode: extra.brandCode || 'NOW', isSpecial: !!extra.isSpecial, baseRule: extra.baseRule || null,
+    qual: extra.qual === true, qualUnitPrice: extra.qualUnitPrice != null ? extra.qualUnitPrice : null,
   };
 }
 function mkProf(code, items, opts = {}) {
@@ -358,9 +359,9 @@ const handCases = JSON.parse(fs.readFileSync('C:/Users/Song/DoubaoWork/chats/202
 // 测试组
 // =====================================================================
 
-test('v2.8.0 版本、缓存键/TTL 默认值与手动代码静态契约', () => {
+test('v2.8.1 版本、缓存键/TTL 默认值与手动代码静态契约', () => {
   const { api } = createSandbox({ bridge: async () => ({ ok: false }) });
-  assert.strictEqual(api.PROBE_CACHE_KEY, 'cart_maker.probeCache.v2');
+  assert.strictEqual(api.PROBE_CACHE_KEY, 'cart_maker.probeCache.v3');
   assert.strictEqual(api.DEFAULT_CACHE_TTL_MIN, 45);
   assert.deepStrictEqual(Array.from(api.CACHE_TTL_CHOICES), [15, 30, 45, 60, 120]);
   assert.strictEqual(api.cmTtlMs(45), 45 * 60 * 1000);
@@ -375,6 +376,7 @@ test('v2.8.0 版本、缓存键/TTL 默认值与手动代码静态契约', () =>
 
   // 新鲜度：429/网络异常 0 不算新鲜；TTL 内 200 新鲜
   const now = Date.now();
+  assert.ok(!api.cmProbeFresh({ status: 503, probedAt: now - 1000 }, now, api.cmTtlMs(45)), '503 不可当新鲜缓存回放');
   assert.ok(api.cmProbeFresh({ status: 200, probedAt: now - 1000 }, now, api.cmTtlMs(45)));
   assert.ok(!api.cmProbeFresh({ status: 429, probedAt: now - 1000 }, now, api.cmTtlMs(45)));
   assert.ok(!api.cmProbeFresh({ status: 0, probedAt: now - 1000 }, now, api.cmTtlMs(45)));
@@ -506,7 +508,7 @@ test('端到端模拟：手动实测→恢复原码→跨页面实例离线缓�
   const probedCodes2 = sb.sim.applyLog.map((x) => x.code).filter((c) => c !== 'ORIG10');
   assert.deepStrictEqual(probedCodes2, ['RATE429'], `智能匹配应只重测 429 临时失败码，实际重测: ${probedCodes2.join(',')}`);
   assert.strictEqual(sb.sim.currentCode, 'ORIG10', '智能匹配后也恢复原码');
-  assert.strictEqual(st2.optimizer.cacheInfo.reuseCount, 3, '智能匹配应精确复用其余 3 个新鲜缓存探针');
+  assert.strictEqual(st2.optimizer.cacheInfo.reuseCount, 4, '智能匹配应精确复用其余 4 个新鲜缓存探针（含当前原码 ORIG10）');
 
   // 过期缓存（savedAt 超过 45 分钟）：离线回放拒绝且 0 试码
   const store = sharedStorage[cacheKey];
@@ -574,8 +576,10 @@ test('计价硬边界：免税 384（gross/1.13）差 1 分、免邮 288、品�
   const mSpecialBrand = baseModel([mkIt(1, 200, 200, 1, { brandCode: 'CGN', isSpecial: true })], [], { freeShippingMin: 288, brandPromoMin: 140 });
   assert.strictEqual(api.evaluateOrder([1], mSpecialBrand, []).shipBasis, 'none', '特价品不计入 CGN/DRB 品牌活动免邮');
 
-  // 品牌 CGN/DRB 满 140 品牌免邮
-  const mBrand = baseModel([mkIt(1, 140, 140, 1, { brandCode: 'CGN' })], [], { freeShippingMin: 288, brandPromoMin: 140 });
+  // 活动免邮只认显式 qual=true（品牌名不再自动触发），且门槛小计只算 qual 非特价行
+  const mBrandOnly = baseModel([mkIt(1, 140, 140, 1, { brandCode: 'CGN' })], [], { freeShippingMin: 288, brandPromoMin: 140 });
+  assert.strictEqual(api.evaluateOrder([1], mBrandOnly, []).freeShip, false, 'brandCode=CGN 未标 qual=true 不免邮');
+  const mBrand = baseModel([mkIt(1, 140, 140, 1, { brandCode: 'CGN', qual: true })], [], { freeShippingMin: 288, brandPromoMin: 140 });
   const eb = api.evaluateOrder([1], mBrand, []);
   assert.strictEqual(eb.freeShip, true);
   assert.strictEqual(eb.shipBasis, 'brand');

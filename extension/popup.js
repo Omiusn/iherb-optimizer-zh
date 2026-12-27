@@ -132,17 +132,49 @@
   });
 
 
+  let manualPending = false;
   async function triggerManualOptimize(forceProbe) {
-    const scope = scopeSelect && scopeSelect.value === 'all' ? 'all' : 'cn';
-    const label = scope === 'all' ? '全区全部' : '中国区相关';
-    setStatus('正在向页面发送手动实测指令…');
-    const tab = await getActiveTab();
-    const res = await sendToTab(tab.id, { type: 'optimize-with-scope', scope, forceProbe: !!forceProbe });
-    if (!res || !res.ok) throw new Error((res && res.error) || '指令发送失败');
-    setStatus(`已启动${forceProbe ? '强制重测' : '智能匹配'}（${label}）。请到面板查看进度或取消实测；页面内已自动执行并恢复原优惠码。`, 'ok');
+    if (manualPending) return;
+    manualPending = true;
+    if (smartBtn) smartBtn.disabled = true;
+    if (forceBtn) forceBtn.disabled = true;
+    try {
+      const scope = scopeSelect && scopeSelect.value === 'all' ? 'all' : 'cn';
+      const label = scope === 'all' ? '全区全部' : '中国区相关';
+      setStatus('正在向页面发送手动实测指令…');
+      const tab = await getActiveTab();
+      const res = await sendToTab(tab.id, { type: 'optimize-with-scope', scope, forceProbe: !!forceProbe });
+      if (!res || !res.ok) throw new Error((res && res.error) || '指令发送失败');
+      if (res.accepted === false) {
+        setStatus('页面内已有实测正在运行或正在启动，请到面板查看进度或取消。', 'error');
+        return;
+      }
+      setStatus(`已启动${forceProbe ? '强制重测' : '智能匹配'}（${label}）。请到面板查看进度或取消实测；页面内已自动执行并恢复原优惠码。`, 'ok');
+    } finally {
+      manualPending = false;
+      if (smartBtn) smartBtn.disabled = false;
+      if (forceBtn) forceBtn.disabled = false;
+    }
   }
   if (smartBtn) smartBtn.addEventListener('click', () => { triggerManualOptimize(false).catch((e) => setStatus(String(e.message || e), 'error')); });
   if (forceBtn) forceBtn.addEventListener('click', () => { triggerManualOptimize(true).catch((e) => setStatus(String(e.message || e), 'error')); });
+
+  // 范围同步：popup 打开时回填面板当前范围；改动时同步回面板（只更新下拉，不自动触发实测）
+  (async () => {
+    try {
+      const tab = await getActiveTab();
+      const st = await sendToTab(tab.id, { type: 'get-opt-status' });
+      if (st && st.ok && (st.scope === 'all' || st.scope === 'cn') && scopeSelect) scopeSelect.value = st.scope;
+    } catch {}
+  })();
+  if (scopeSelect) {
+    scopeSelect.addEventListener('change', async () => {
+      try {
+        const tab = await getActiveTab();
+        await sendToTab(tab.id, { type: 'set-opt-scope', scope: scopeSelect.value === 'all' ? 'all' : 'cn' });
+      } catch {}
+    });
+  }
 
   previewBtn.addEventListener('click', async () => {
     setStatus('正在抓取购物车…');

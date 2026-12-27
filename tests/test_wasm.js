@@ -41,6 +41,8 @@ function mkItem(id, listUnit, baseUnit, qty, extra = {}) {
     brandCode: extra.brandCode || 'NOW',
     isSpecial: !!extra.isSpecial,
     baseRule: extra.baseRule || null,
+    qual: extra.qual === true,
+    qualUnitPrice: extra.qualUnitPrice !== undefined ? extra.qualUnitPrice : null,
   };
 }
 function mkProfile(code, items, opts = {}) {
@@ -146,7 +148,7 @@ test('wasm exact DP matches JS exact DP on 40 randomized small instances (incl. 
         for (let s = 0; s < nSteps; s++) steps.push({ pct: [10, 15, 25, 40][rndInt(0, 3)] });
         baseRule = { steps };
       }
-      items.push(mkItem(i + 1, list, base, qty, { brandCode: brand, isSpecial: rand() < 0.2, baseRule }));
+      items.push(mkItem(i + 1, list, base, qty, { brandCode: brand, isSpecial: rand() < 0.2, baseRule, qual: rand() < 0.5, qualUnitPrice: rand() < 0.3 ? round2(list * 0.87) : null }));
     }
     const profiles = [];
     const nProf = rndInt(1, 4);

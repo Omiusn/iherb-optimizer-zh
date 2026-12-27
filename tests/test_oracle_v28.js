@@ -41,7 +41,7 @@ function rawSolveBytes(model) {
 
 function round2(x) { return Math.round((x + Number.EPSILON) * 100) / 100; }
 function mkIt(id, listUnit, baseUnit, qty, extra = {}) {
-  return { id: 'p-' + id, pid: String(id), name: 'I' + id, qty, listUnit, baseUnit, brandCode: extra.brandCode || 'NOW', isSpecial: !!extra.isSpecial, baseRule: extra.baseRule || null };
+  return { id: 'p-' + id, pid: String(id), name: 'I' + id, qty, listUnit, baseUnit, brandCode: extra.brandCode || 'NOW', isSpecial: !!extra.isSpecial, baseRule: extra.baseRule || null, qual: extra.qual !== undefined ? extra.qual === true : extra.brandCode === 'CGN' };
 }
 function mkProf(code, items, opts = {}) {
   const tiers = opts.tiers || [{ min: opts.threshold != null ? opts.threshold : 0, pct: opts.pct != null ? opts.pct : 20 }];

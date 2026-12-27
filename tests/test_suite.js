@@ -53,6 +53,7 @@ function mkItem(id, listUnit, baseUnit, qty, extra = {}) {
     id: 'p-' + id, pid: String(id), name: 'Item' + id,
     qty, listUnit, baseUnit,
     brandCode: extra.brandCode || 'BR',
+    qual: extra.qual === true,
   };
 }
 function mkProfile(code, items, opts = {}) {
@@ -115,9 +116,9 @@ function checkAccounting(plan, model, label) {
         const k = o.counts[i];
         if (!k) continue;
         const it = model.items[i];
-        if (!it.isSpecial) {
+        if (it.qual === true && !it.isSpecial) {
           regularBase += round2(it.baseUnit * k);
-          if (BRAND_QUAL.has(String(it.brandCode || '').toUpperCase())) hasQual = true;
+          hasQual = true;
         }
       }
       regularBase = round2(regularBase);
@@ -304,39 +305,43 @@ test('CN free-shipping model: base subtotal + brand promo + special exclusion', 
   const stdFree = api.evaluateOrder([1], mStd2);
   assert.strictEqual(stdFree.freeShip, true);
   assert.strictEqual(stdFree.shipBasis, 'standard');
-  // 品牌活动：CGN / DRB 普通商品，普通商品券前小计 >= 140
-  const cgn139 = mkItem(3, 200, 139.99, 1, { brandCode: 'CGN' });
+  // 仅显式标记参与（qual=true）的商品才计活动门槛；仅 brandCode=CGN/DRB 不再自动参与
+  const cgnBrandOnly = mkItem(3, 200, 150, 1, { brandCode: 'CGN' });
+  assert.strictEqual(api.evaluateOrder([1], makeModel([cgnBrandOnly], [], { brandPromoMin: 140 })).freeShip, false, '仅品牌名不免邮');
+  const cgn139 = mkItem(3, 200, 139.99, 1, { brandCode: 'CGN', qual: true });
   const m139 = makeModel([cgn139], [], { brandPromoMin: 140 });
   assert.strictEqual(api.evaluateOrder([1], m139).freeShip, false);
-  const cgn140 = mkItem(4, 200, 140, 1, { brandCode: 'CGN' });
+  const cgn140 = mkItem(4, 200, 140, 1, { brandCode: 'CGN', qual: true });
   const m140 = makeModel([cgn140], [], { brandPromoMin: 140 });
   const brandFree = api.evaluateOrder([1], m140);
   assert.strictEqual(brandFree.freeShip, true);
   assert.strictEqual(brandFree.shipBasis, 'brand');
-  const drb = mkItem(5, 250, 150, 1, { brandCode: 'DRB' });
+  const drb = mkItem(5, 250, 150, 1, { brandCode: 'DRB', qual: true });
   const mDrb = makeModel([drb], [], { brandPromoMin: 140 });
   assert.strictEqual(api.evaluateOrder([1], mDrb).shipBasis, 'brand');
-  // 特价商品不计入活动小计，也不能触发
-  const cgnSpecial = mkItem(6, 300, 200, 1, { brandCode: 'CGN' });
+  // 特价商品即使 qual=true 也不计入活动小计，也不能触发
+  const cgnSpecial = mkItem(6, 300, 200, 1, { brandCode: 'CGN', qual: true });
   cgnSpecial.isSpecial = true;
   const mSpec = makeModel([cgnSpecial], [], { brandPromoMin: 140 });
   const specEv = api.evaluateOrder([1], mSpec);
   assert.strictEqual(specEv.freeShip, false);
   assert.strictEqual(specEv.regularBaseSubtotal, 0);
-  // 混合：非特价小计达标 + 含特价商品时仍可触发
-  const cgnReg100 = mkItem(7, 150, 100, 1, { brandCode: 'CGN' });
+  // 混合：门槛小计只累加 qual=true 的非特价商品（非参与商品 NOW 不计入）
+  const cgnReg100 = mkItem(7, 150, 100, 1, { brandCode: 'CGN', qual: true });
   const nowReg40 = mkItem(8, 60, 40, 1, { brandCode: 'NOW' });
   const m140Mix = makeModel([cgnReg100, nowReg40], [], { brandPromoMin: 140 });
-  const mixFree = api.evaluateOrder([1, 1], m140Mix);
-  assert.strictEqual(mixFree.freeShip, true);
+  const mixNo140 = api.evaluateOrder([1, 1], m140Mix);
+  assert.strictEqual(mixNo140.freeShip, false, '非参与行小计不得凑活动门槛');
+  assert.strictEqual(mixNo140.regularBaseSubtotal, 100);
+  const mixFree = api.evaluateOrder([2, 0], makeModel([cgnReg100, nowReg40], [], { brandPromoMin: 140 }));
   assert.strictEqual(mixFree.shipBasis, 'brand');
-  assert.strictEqual(mixFree.regularBaseSubtotal, 140);
-  const cgnSpec100 = mkItem(9, 150, 100, 1, { brandCode: 'CGN' });
+  assert.strictEqual(mixFree.regularBaseSubtotal, 200);
+  const cgnSpec100 = mkItem(9, 150, 100, 1, { brandCode: 'CGN', qual: true });
   cgnSpec100.isSpecial = true;
   const m100Mix = makeModel([cgnReg100, cgnSpec100], [], { brandPromoMin: 140 });
-  const mixNo = api.evaluateOrder([1, 1], m100Mix);
-  assert.strictEqual(mixNo.freeShip, false);
-  assert.strictEqual(mixNo.regularBaseSubtotal, 100);
+  const mixSpecEv = api.evaluateOrder([1, 1], m100Mix);
+  assert.strictEqual(mixSpecEv.freeShip, false);
+  assert.strictEqual(mixSpecEv.regularBaseSubtotal, 100);
   // 关闭活动（门槛 0）后不再触发
   const mOff = makeModel([cgn140], [], { brandPromoMin: 0 });
   assert.strictEqual(api.evaluateOrder([1], mOff).freeShip, false);
@@ -678,7 +683,7 @@ test('buildModelFromProbes integration: tiers, sale exclusion, list/base discoun
   assert.strictEqual(prof.tiers.length, 2, 'GOLDCN progress bar must not add a bogus ¥500 tier to T25');
   const ev = api.evaluateOrder([5, 1], model, [prof]);
   assert.strictEqual(ev.gross, 619.41);
-  assert.strictEqual(model.brandPromoMin, 140);
+  assert.strictEqual(model.brandPromoMin, 0, 'brandPromoMin 默认保守为 0，不从设置缺省值落到 140');
   assert.strictEqual(model.items[0].isSpecial, false);
   assert.strictEqual(model.items[1].isSpecial, true);
   assert.strictEqual(model.items[0].brandCode, 'CGN');
@@ -804,7 +809,8 @@ test('audit hardening: tier parsing, cap/fixed-amount, code attribution, region 
   };
   const pNull = { code: 'X15', ok: true, status: 200, applied: { validApplied: false, rawAmount: 0 }, cart: { subTotal: null, lineItems: [], invalidPromoCodeMessage: '再买 ¥50.00 即可解锁 15%' } };
   m = api.buildModelFromProbes(baseCart, [pNull], { taxFreeMax: 384, freeShippingMin: 288, shippingFee: 20 });
-  assert.ok(m.invalid[0].tiers.some((x) => x.min === 550 && x.pct === 15));
+  const condProf = m.profiles.find((p) => p.isConditional && Array.isArray(p.tiers) && p.tiers.some((x) => x.min === 550 && x.pct === 15));
+  assert.ok(condProf, '纯门槛短差码折算为可求解的 isConditional profile（门槛 550 / 15%）');
   st.optimizer.catalogMetas = {};
   st.currencyCode = prevCur;
 });

@@ -46,6 +46,14 @@
     // 忽略 v1 savedForLater 与 v2 工具接口（light/share-url/setShipping/subscribe），避免污染真实购物车 API 版本
     const m = u.match(/\/api\/Carts\/(v[23])\/(?!savedForLater\b|light\/|share-url\b|setShipping\b|subscribe\b)/i);
     if (m) captured.__version = m[1].toLowerCase();
+    if (/\/api\/Carts(\/|$)/i.test(u)) {
+      try {
+        const abs = new URL(u, typeof location !== 'undefined' ? location.href : 'https://checkout3.iherb.com/');
+        if ((abs.protocol === 'http:' || abs.protocol === 'https:') && /(^|\.)iherb\.com$/i.test(abs.hostname)) {
+          captured.__cartOrigin = abs.origin;
+        }
+      } catch {}
+    }
   }
 
   // ---------- 监听页面自身的 fetch / XHR，捕获请求头 ----------
@@ -168,6 +176,26 @@
       const nd = getNextData();
       if (nd.cfg && nd.cfg.cartApi) return String(nd.cfg.cartApi).replace(/\/+$/, '');
     } catch {}
+    if (captured.__cartOrigin) return captured.__cartOrigin;
+    // 主站 /pr/、/info/ 页没有 __NEXT_DATA__，相对 /api/Carts 在主站域不可达（实测 CORS/404）；
+    // checkout3 购物车 API 已实测允许跨域携带凭证调用，作为绝对地址兜底。
+    return 'https://checkout3.iherb.com';
+  }
+
+  function inferCurrencyCode(cart, sm, li) {
+    try {
+      const h = getCartHeaders();
+      if (h.Pref) {
+        const p = JSON.parse(h.Pref);
+        if (p && typeof p.crc === 'string' && /^[A-Z]{3}$/i.test(p.crc)) return p.crc.toUpperCase();
+      }
+    } catch {}
+    const txt = String((cart && (cart.shippingTotal || cart.cartTotal)) || (li && li.listPrice) || '');
+    if (/¥|￥/.test(txt)) return 'CNY';
+    if (/€/.test(txt)) return 'EUR';
+    if (/£/.test(txt)) return 'GBP';
+    if (/₩/.test(txt)) return 'KRW';
+    if (/\$/.test(txt)) return 'USD';
     return '';
   }
 
@@ -293,8 +321,12 @@
     const numOrNull = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
     const thFromCart = numOrNull(cart.freeShippingLocalCurrencyThreshold);
     const thFromSm = sm ? numOrNull(sm.freeShippingLocalCurrencyThreshold) : null;
+    const firstLine = li[0] || null;
+    const isFreeShip = sm && typeof sm.isFree === 'boolean'
+      ? sm.isFree
+      : (numOrNull(cart.shippingTotalDecimal) === 0 && li.length > 0);
     return {
-      currencyCode: cart.currencyCode || '',
+      currencyCode: cart.currencyCode || inferCurrencyCode(cart, sm, firstLine),
       country: cart.country && cart.country.countryCode ? String(cart.country.countryCode) : '',
       languageCode: cart.languageCode || '',
       subTotal: numOrNull(cart.subTotalRawAmount),
@@ -303,9 +335,17 @@
       cartTotalText: cart.cartTotal != null ? String(cart.cartTotal) : null,
       shippingTotal: cart.shippingTotal != null ? String(cart.shippingTotal) : null,
       shippingTotalDecimal: numOrNull(cart.shippingTotalDecimal),
+      shippingFree: isFreeShip,
+      shippingMethodFree: sm && typeof sm.isFree === 'boolean' ? sm.isFree : null,
+      shippingFreeDisplayName: sm && sm.shippingFreeDisplayName ? String(sm.shippingFreeDisplayName) : null,
+      freeShippingRatio: numOrNull(cart.freeShippingRatio),
       freeShippingThreshold: (thFromCart && thFromCart > 0) ? thFromCart : ((thFromSm && thFromSm > 0) ? thFromSm : null),
-      shippingFee: sm && sm.shippingCost ? numOrNull(sm.shippingCost.rawAmount) : null,
-      promoCode: cart.promoCode || null,
+      shippingFee: sm && sm.shippingCost ? numOrNull(sm.shippingCost.rawAmount) : numOrNull(cart.shippingTotalDecimal),
+      promoCode: cart.promoCode || (od && od.couponCode) || null,
+      promoCodeType: od && od.couponCodeType != null
+        ? Number(od.couponCodeType)
+        : (cart.appliedCouponCodeType === 1 || cart.appliedCouponCodeType === 2 ? Number(cart.appliedCouponCodeType) : null),
+      appliedCouponCodeType: cart.appliedCouponCodeType != null ? Number(cart.appliedCouponCodeType) : null,
       promoDiscount: od ? {
         couponCode: od.couponCode || null,
         couponCodeType: od.couponCodeType != null ? Number(od.couponCodeType) : null,
@@ -341,6 +381,7 @@
         discountAmount: numOrNull(duty.discountAmount) || 0,
         rawAmount: numOrNull(duty.rawAmount) || 0,
       } : null,
+      taxFreeThreshold: numOrNull(cart.taxFreeLocalCurrencyThreshold != null ? cart.taxFreeLocalCurrencyThreshold : (duty && duty.taxFreeThreshold != null ? duty.taxFreeThreshold : null)),
       lineItems: li.map((l) => {
         const info = l.productInfo || {};
         const prod = info.product || {};
@@ -350,7 +391,8 @@
         return {
           productId: lineProductId(l),
           quantity: Number(l.quantity) || 0,
-          selected: !!l.selected,
+          // v2 显式 selected:false 才是未勾选；v3 行无 selected 键（undefined !== false => true），不能误判未勾选
+          selected: l.selected !== false,
           title: l.displayName || info.displayName || prod.displayName || l.title || '',
           brandName: l.brandName || info.brandName || '',
           brandCode: l.brandCode || prod.brandCode || '',
@@ -361,6 +403,8 @@
           maxAvailableQuantity: numOrNull(l.maxAvailableQuantity),
           minBuyQuantity: numOrNull(l.minBuyQuantity),
           available: !(l.isOutOfStock || l.isDiscontinued || l.isInUnavailableGroup || l.isAvailable === false),
+          // 仅显式活动参与证据为 true；绝不按品牌名猜测（购物车行无该布尔字段时恒 false，保守不虚报活动免邮）
+          qual: l.promoFreeShippingQual === true || l.brandPromoQual === true || l.freeShippingQual === true,
           discounts: rawDiscounts.map((d) => ({
             type: d.discountType,
             amount: Number(d.amount) || 0,
@@ -406,44 +450,69 @@
   // ---------- 优惠码接口 ----------
   async function removeCoupon() {
     let isReferral = false;
+    let hasPromoPart = false;
+    let hasIndependentRewards = false;
     try {
       const cur = await fetchCartState();
       if (cur.ok && cur.cart) {
         const od = cur.cart.orderDiscount;
-        if (od && Number(od.couponCodeType) === 2) isReferral = true;
+        const rootType = cur.cart.appliedCouponCodeType != null ? Number(cur.cart.appliedCouponCodeType) : null;
+        if (od) hasPromoPart = Number(od.couponCodeType) !== 2;
+        if ((od && Number(od.couponCodeType) === 2) || (!od && rootType === 2)) isReferral = true;
+        const rwTotal = Number(cur.cart.rewardsDiscountsTotal);
+        if (Number.isFinite(rwTotal) && rwTotal > 0) {
+          hasIndependentRewards = true;
+          isReferral = true;
+        }
       }
     } catch {}
-    let res = await apiRequestWithRetry('DELETE', cartUrl(isReferral ? '/rewardsDiscountCode' : '/promoCode'), null);
-    if (!res.ok && isReferral) {
+    let res;
+    if (isReferral) {
+      res = await apiRequestWithRetry('DELETE', cartUrl('/rewardsDiscountCode'), null);
+      if (!res.ok && !hasPromoPart) {
+        res = await apiRequestWithRetry('DELETE', cartUrl('/promoCode'), null);
+      }
+      if (hasPromoPart || hasIndependentRewards) {
+        // 普通促销券与独立 rewards 并存时两类都删，避免残留折扣污染后续试码
+        const pr = await apiRequestWithRetry('DELETE', cartUrl('/promoCode'), null);
+        if (hasPromoPart && !res.ok && pr.ok) res = pr;
+      }
+    } else {
       res = await apiRequestWithRetry('DELETE', cartUrl('/promoCode'), null);
     }
     if (res.ok) return { ok: true, status: res.status, cart: res.json || null };
     return { ok: false, status: res.status, reason: failureReason(res), cart: null };
   }
 
-  async function applyCouponCode(code) {
-    const res = await apiRequestWithRetry('POST', cartUrl('/applyCoupon'), { couponCode: code, isChallenge: false });
+  async function applyCouponCode(code, codeType) {
+    const body = { couponCode: code, isChallenge: false };
+    const ct = Number(codeType);
+    if (ct === 1 || ct === 2) body.couponCodeType = ct;
+    const res = await apiRequestWithRetry('POST', cartUrl('/applyCoupon'), body);
     if (res.ok && res.json && typeof res.json === 'object') {
       const od = res.json.orderDiscount || null;
+      const rewardsApplied = ct === 2 && Number(res.json.appliedCouponCodeType) === 2 && !(od && od.validApplied === false);
       return {
         ok: true,
         status: res.status,
         applied: od ? {
           code: od.couponCode || code,
-          validApplied: !!od.validApplied,
+          validApplied: !!od.validApplied || rewardsApplied,
           rawAmount: Number(od.rawAmount) || 0,
           appliedToProductsCount: Number(od.appliedToProductsCount) || 0,
           message: od.discountMessage || res.json.invalidPromoCodeMessage || '',
           invalidMessage: res.json.invalidPromoCodeMessage || null,
           toastType: res.json.toastType != null ? res.json.toastType : null,
+          couponCodeType: od.couponCodeType != null ? Number(od.couponCodeType) : (ct || null),
         } : {
           code,
-          validApplied: false,
+          validApplied: rewardsApplied,
           rawAmount: 0,
           appliedToProductsCount: 0,
-          message: res.json.invalidPromoCodeMessage || '',
-          invalidMessage: res.json.invalidPromoCodeMessage || null,
+          message: rewardsApplied ? '奖励折扣已生效' : (res.json.invalidPromoCodeMessage || ''),
+          invalidMessage: rewardsApplied ? null : (res.json.invalidPromoCodeMessage || null),
           toastType: res.json.toastType != null ? res.json.toastType : null,
+          couponCodeType: ct || null,
         },
         cart: res.json,
       };
@@ -923,7 +992,7 @@
     if (type === 'applyCoupon') {
       const code = spec && spec.code ? String(spec.code).trim().toUpperCase() : '';
       if (!code) return { ok: false, status: 0, reason: '优惠码为空', applied: null, cart: null };
-      const r = await applyCouponCode(code);
+      const r = await applyCouponCode(code, spec && spec.codeType);
       let cart = r.cart;
       if (!cart) {
         const s = await fetchCartState();
@@ -978,6 +1047,7 @@
     }
     if (type === 'applyCoupon') {
       if (typeof spec.code !== 'string' || !CODE_RE.test(spec.code.trim().toUpperCase())) return '优惠码格式无效';
+      if (spec.codeType != null && Number(spec.codeType) !== 1 && Number(spec.codeType) !== 2) return '优惠码类型无效';
       return null;
     }
     return '未知操作';

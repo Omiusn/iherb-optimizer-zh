@@ -1,10 +1,10 @@
 // iHerb optimizer core (Rust -> WebAssembly, pure std, no external crates).
-// 1:1 port of swarm-notes/main-proto/engine_frozen.js (frozen protocol v2).
+// 1:1 port of swarm-notes/main-proto/engine_frozen.js (frozen protocol v1/v2/v3).
 //
 // Binary protocol (all little-endian):
 // Input:
 //   [0..8] magic b"IHOPT001"
-//   u32 version (1 or 2)
+//   u32 version (1, 2 or 3)
 //   u8 is_cn, u8 decimals, u8 pad, u8 pad
 //   f64 tax_rate, tax_free_max, free_shipping_min, shipping_fee, brand_promo_min
 //   u32 n_items; per item: u32 qty, f64 list_unit, f64 base_unit,
@@ -16,6 +16,7 @@
 //     tiers: f64 min, f64 pct (NaN = null), eligible n_items bytes,
 //     unit_price n_items f64
 //   v2 tail (version>=2): per profile u32 fixed_off_minor, u32 cap_minor
+//   v3 tail (version==3): n_items x f64 qual_unit_price (NaN/non-finite = none)
 // Output:
 //   u8 status (0 ok, 1 error); if error: u32 len + utf8 bytes
 //   ok: u8 exact, u32 n_orders; per order: i32 profile_index(-1 none),
@@ -50,53 +51,53 @@ static mut BT_LEN: usize = 0;
 
 #[no_mangle]
 pub extern "C" fn diag_bt_buf() -> *const u8 {
-    unsafe { BT_BUF.as_ptr() }
+    std::ptr::addr_of!(BT_BUF).cast::<u8>()
 }
 
 #[no_mangle]
 pub extern "C" fn diag_bt_len() -> usize {
-    unsafe { BT_LEN }
+    unsafe { std::ptr::addr_of!(BT_LEN).read() }
 }
 static mut DIAG_DUMP: [i64; 24] = [0i64; 24];
 
 #[no_mangle]
 pub extern "C" fn diag_dump() -> *const i64 {
-    unsafe { DIAG_DUMP.as_ptr() }
+    std::ptr::addr_of!(DIAG_DUMP).cast::<i64>()
 }
 
 #[no_mangle]
 pub extern "C" fn diag_dump_len() -> usize {
-    unsafe { DIAG_DUMP.len() }
+    24
 }
 
 #[no_mangle]
 pub extern "C" fn diag_stage() -> u32 {
-    unsafe { DIAG_STAGE }
+    unsafe { std::ptr::addr_of!(DIAG_STAGE).read() }
 }
 
 #[no_mangle]
 pub extern "C" fn diag_info() -> i64 {
-    unsafe { DIAG_INFO }
+    unsafe { std::ptr::addr_of!(DIAG_INFO).read() }
 }
 
 #[no_mangle]
 pub extern "C" fn diag_panic_buf() -> *const u8 {
-    unsafe { PANIC_BUF.as_ptr() }
+    std::ptr::addr_of!(PANIC_BUF).cast::<u8>()
 }
 
 #[no_mangle]
 pub extern "C" fn diag_panic_len() -> usize {
-    unsafe { PANIC_LEN }
+    unsafe { std::ptr::addr_of!(PANIC_LEN).read() }
 }
 
 #[no_mangle]
 pub extern "C" fn diag_loc_buf() -> *const u8 {
-    unsafe { PANIC_LOC_BUF.as_ptr() }
+    std::ptr::addr_of!(PANIC_LOC_BUF).cast::<u8>()
 }
 
 #[no_mangle]
 pub extern "C" fn diag_loc_len() -> usize {
-    unsafe { PANIC_LOC_LEN }
+    unsafe { std::ptr::addr_of!(PANIC_LOC_LEN).read() }
 }
 
 fn install_hook() {
@@ -114,18 +115,18 @@ fn install_hook() {
             .unwrap_or_else(|| "?".to_string());
         unsafe {
             let mb = msg.as_bytes();
-            let n = mb.len().min(PANIC_BUF.len());
-            PANIC_BUF[..n].copy_from_slice(&mb[..n]);
-            PANIC_LEN = n;
+            let n = mb.len().min(600);
+            std::ptr::copy_nonoverlapping(mb.as_ptr(), std::ptr::addr_of_mut!(PANIC_BUF).cast::<u8>(), n);
+            std::ptr::addr_of_mut!(PANIC_LEN).write(n);
             let lb = loc.as_bytes();
-            let ln = lb.len().min(PANIC_LOC_BUF.len());
-            PANIC_LOC_BUF[..ln].copy_from_slice(&lb[..ln]);
-            PANIC_LOC_LEN = ln;
+            let ln = lb.len().min(200);
+            std::ptr::copy_nonoverlapping(lb.as_ptr(), std::ptr::addr_of_mut!(PANIC_LOC_BUF).cast::<u8>(), ln);
+            std::ptr::addr_of_mut!(PANIC_LOC_LEN).write(ln);
             let bt = std::backtrace::Backtrace::force_capture();
             let bs = format!("{bt}");
-            let bn = bs.len().min(BT_BUF.len());
-            BT_BUF[..bn].copy_from_slice(&bs.as_bytes()[..bn]);
-            BT_LEN = bn;
+            let bn = bs.len().min(2400);
+            std::ptr::copy_nonoverlapping(bs.as_ptr(), std::ptr::addr_of_mut!(BT_BUF).cast::<u8>(), bn);
+            std::ptr::addr_of_mut!(BT_LEN).write(bn);
         }
     }));
 }
@@ -162,6 +163,13 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 
 #[no_mangle]
 pub unsafe extern "C" fn solve(ptr: *const u8, len: usize) {
+    // Reset per-call diagnostic state so a previous solve cannot leak buffers.
+    std::ptr::addr_of_mut!(DIAG_STAGE).write(0);
+    std::ptr::addr_of_mut!(DIAG_INFO).write(0);
+    std::ptr::addr_of_mut!(PANIC_LEN).write(0);
+    std::ptr::addr_of_mut!(PANIC_LOC_LEN).write(0);
+    std::ptr::addr_of_mut!(BT_LEN).write(0);
+    std::ptr::write_bytes(std::ptr::addr_of_mut!(DIAG_DUMP), 0, 24);
     let input = if len == 0 {
         &[][..]
     } else if ptr.is_null() {
@@ -254,6 +262,7 @@ struct Item {
     qual: bool,
     has_rule: bool,
     steps: Vec<f64>,
+    qual_unit_micro: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -489,13 +498,21 @@ impl Solver {
                 lb.push(Solver::line_base_int(micro_div, it, k));
                 ll.push(round_half_up(it.list_micro * k, micro_div));
                 lp.push(Solver::line_list_price_int(micro_div, it, k));
-                rb.push(if it.is_special { 0 } else { *lb.last().unwrap() });
+                let rb_val = if it.qual && !it.is_special {
+                    match it.qual_unit_micro {
+                        Some(qum) => round_half_up(qum * k, micro_div),
+                        None => *lb.last().unwrap(),
+                    }
+                } else {
+                    0
+                };
+                rb.push(rb_val);
             }
             line_base.push(lb);
             line_list.push(ll);
             line_price.push(lp);
             reg_base.push(rb);
-            qual.push(if it.qual { 1 } else { 0 });
+            qual.push(if it.qual && !it.is_special { 1 } else { 0 });
         }
 
         // Price-class grouping.
@@ -2333,7 +2350,7 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
         return Err("bad magic".to_string());
     }
     let version = r.u32()?;
-    if version != 1 && version != 2 {
+    if version != 1 && version != 2 && version != 3 {
         return Err(format!("unsupported version {}", version));
     }
     let is_cn = r.u8()? != 0;
@@ -2388,6 +2405,7 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
             qual: (flags & 2) != 0,
             has_rule,
             steps,
+            qual_unit_micro: None,
         });
     }
 
@@ -2451,9 +2469,9 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
         });
     }
 
-    // v2 tail: per-profile fixed_off_minor / cap_minor (minor units, 0 = none).
+    // v2 tail (version>=2): per-profile fixed_off_minor / cap_minor (minor units, 0 = none).
     let mut tail: Vec<(i64, i64)> = Vec::with_capacity(n_profiles);
-    if version == 2 {
+    if version >= 2 {
         if input.len() - r.pos < n_profiles * 8 {
             return Err("v2 tail truncated".to_string());
         }
@@ -2472,6 +2490,17 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
         prof.fixed_off_minor = fixed;
         prof.has_cap = cap_raw > 0;
         prof.cap_minor = if prof.has_cap { cap_raw } else { 0 };
+    }
+
+    // v3 tail: n_items x f64 qual_unit_price (NaN/non-finite = None, do not override default).
+    if version == 3 {
+        if input.len() - r.pos < n_items * 8 {
+            return Err("v3 qual price tail truncated".to_string());
+        }
+        for it in items.iter_mut() {
+            let u = r.f64()?;
+            it.qual_unit_micro = if u.is_finite() { Some(micro(u)) } else { None };
+        }
     }
 
     if r.pos != input.len() {
