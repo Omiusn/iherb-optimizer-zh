@@ -3,7 +3,7 @@
   "name": "iHerb 智能拆单助手（拆单 + 优惠码优化）",
   "version": "2.8.1",
   "minimum_chrome_version": "111",
-  "description": "手动触发的优惠码与拆单联合优化：打开面板/刷新仅秒级回放未过期本地缓存（cart_maker.probeCache.v3），0 试码、不改码；面板骨架稳定局部更新不闪烁；活动免邮按显式参与商品与接口实收运费保守校准（默认关闭猜测门槛）。",
+  "description": "iHerb 拆单与优惠码比价助手：手动试码并复用本地缓存，自由选择中国区或全区优惠码，综合免税、免邮与限次规则计算低实付方案，支持安全拆分与一键恢复商品。",
   "action": {
     "default_popup": "popup.html",
     "default_title": "iHerb 智能拆单助手",
