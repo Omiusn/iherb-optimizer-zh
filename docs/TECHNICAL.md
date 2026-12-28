@@ -50,9 +50,13 @@ WASM 调用全部串行化，解码后的结果在下次求解前已拷贝为独
 ### 单码计价模式
 
 - **普通百分比模型（`rateModel`）**：由整单实测得出 `appliedPct` 与每行 `eligible` 标记，比较按原价打折（`discountBase = 'list'`）与按券前价打折（`'base'`）两种模式，选择逐行取整加总后与接口实测 `adjustedSubTotal` 最接近且在行舍入容差内的模式。`tiers` 多档门槛按原价小计 `listMinor` 判断。若实测值不符合百分比模型（例如存在非百分比 type 50 明细或封顶文案且无自洽验证），不强行套百分比外推。
-- **固定金额减免（`fixedOff`）**：每单立减一次。减免额依次取优惠码对象面值、`type = 50` 行减免和或实测减免额；子集订单的券后金额按 `base − min(fixedOff, eligBase)` 计算（减免不超过适用基数），门槛绝不用整单原价回填成假门槛。
+- **固定金额减免（`fixedOff`）**：每单立减一次。减免额依次取优惠码对象面值、真实增量减免 `lineGainSum`、`type = 50` 行减免和，且不超过实测真实增量减免；子集订单按 `base − min(fixedOff, eligBase)` 计算。门槛优先取明确文本/API 门槛，完全未知时回退到实测成功车券前小计（不向更小的拆单外推立减）。
 - **封顶金额（`capAmount`）**：对「最高减 / up to / 封顶」类折扣记录封顶额，避免把封顶宣传语当成无上限折扣率。
-- **实测可用候选（v2.8.2 起严格口径）**：`model.profiles` 只包含接口实测 `validApplied=true` 且实减 `rawAmount > 0` 且码名匹配的券。未通过实测的券一律归入 `model.invalid`（展示接口真实原因）。
+- **实测可用与真实收益口径（v2.8.3）**：进入 `model.profiles` 必须同时满足：① 接口实测 `validApplied === true` 且回包码名与检测码一致；② **真实收益大于 0**：按「无券基线行金额 − 探针行 `adjustedTotal`」计算逐行增量，合计商品增量减免 `lineGainSum > 0.01`、实际运费减少 `shipDelta > 0.01` 或实测触发免邮（`codeFreeShip`）三者有其一。仅把原有特价换贴成 `type 50`（行价未降）导致 `rawAmount` 虚高的伪生效券归入 `model.invalid`。
+  - **`eligible` 与 `appliedPct`**：只把 `deltaLine > 0.01` 的行标为 `eligible=true` 并读取其 `type 50` 百分比，防止特价标签值污染券折扣率。
+  - **逐行 `min` 计价**：`useRate` 分支在 `list` 与 `base` 模式下均对 eligible 行取 `min(lineBaseArr[g][k], val - disc)`，非 eligible 行取 `lineBaseArr[g][k]`；且要求子单至少含一件 `eligible` 商品（`anyElig`），否则返回 `null`。该口径在 `仅 25% 特价车`、`10.87%/40% 特价混合车` 真实回包上与接口 `adjustedSubTotal` 精确到分一致。
+  - **`codeFreeShip`（券助免邮）**：当探针车 `shippingFree=true`、`shippingTotalDecimal=0`、非配送不可用而基线未免邮时设置 `codeFreeShip: true`。`computeFinal` 免邮条件为 `baseMinor >= freeShipMinor || (codeFreeShip && 券已通过门槛/anyElig 判定) || 品牌活动免邮`，对应 `shipBasis='code'`。若商品零增量减免而仅有免邮收益（`pureShipOnly`），建模为非 `rateModel`、`fixedOff=0`、按基线价计价且保守门槛 = 实测车券前小计的纯免邮 profile。
+  - **文案字段与档位**：优惠码提示统一读取 `od.discountMessage || od.message`、`od.tooltipTexts`、`probe.applied.message/invalidMessage`、`progressForCode.message/tooltip`（用 ` ｜ ` 分隔防跨串）。当前档门槛 `curMin` 优先取匹配 `appliedPctNumber` 的正数文本门槛与 `S` 的较小者，无明确依据时取 `S`（实测车券前原价小计 `cart.subTotal`），保留明确配对的低价低档与高于 `S` 的高价高档。
   - 为什么不再把「未过门槛/条件码」折算进 `profiles`：① iHerb 失败回包常附带通用 `cartDiscount[].eligibleMessage`（「您尚未满足促销条件」），按正则匹配「条件/尚未满足」会把品牌不适用、设备限制、地区限制全部误判成差门槛；② 门槛按子订单小计判定，当前完整购物车未达门槛时拆单只会降低每单小计，子单不可能达标；③ 未通过实测的券真实适用品牌/商品集合未知，不能把所有非特价行设为 `eligible` 按面值百分比外推。
   - `model.conditionals` 仅记录具有显式短差金额文案（如「加入 ¥X 解锁…」）的纯参考元数据，不进入求解器候选池。
 - **逐行适用性与严格匹配**：`evaluateWithProfile` 严格按指定 profile 计算（指定码计价与挑最优码分离），桥接返回后校验 `ev.code` 与实际选中码一致，不再出现「指定 A 码却静默按更便宜的无码价返回」导致限次统计漏算。
@@ -66,17 +70,19 @@ WASM 调用全部串行化，解码后的结果在下次求解前已拷贝为独
   - 活动门槛小计 `regBase` 只累加 `qual && !isSpecial` 的非特价参与行券前小计，支持 `qualUnitPrice` 覆盖单价；非参与商品和特价商品均不计入；
   - **交叉校验压制**：若基线车接口实收运费 `> 0` 且未免邮，而模型算出整单可享活动免邮，则置 `brandPromoSuppressed = true`，本次关闭活动免邮并按实收运费计算。
 - **运费**：满足任一免邮条件则运费为 `0`；否则取手动指定运费（优先）或接口实测非免邮运费校准值（观测最大值），无观测回退默认设置值。
+- **配送可用性与承运上限**：`compactCart` 取 `shippingMethodList` 中 `isSelected` 项（缺省首个）；若存在 `unavailNotes` 或 `availableStatus` 非 0，记 `shippingUnavailable = true` 且 `shippingFree = false`、`shippingFee = null`（超重超限时接口根运费常显示 0，这是「不可配送」而非「免邮」，也不进入 `collectShipObs`）。`parseShippingLimits` 优先从 `shippingLimitReasons` 解析「金额限制 ¥X」「Y 公斤上限」，回退解析配送说明 `additionalInfoList`。`model.shipMaxWeightKg`、`model.shipMaxAmount` 配合行 `unitWeightKg` 在内核中判定 `shipLimitOk`：当单件最大重量 ≤ 上限时启用重量强约束（`sum(unitWeightG*k) > shipMaxWeightG` 则不可行），当单件最大基线金额 ≤ 上限时启用金额强约束（券前 `baseMinor > shipMaxAmountMinor` 则不可行）；单件自身超限时不强卡避免无解，由 UI 提示。所有 `feasible` 判定在 JS 与 Rust 中一致包含 `shipLimitOk`。
 
 ## 4. 二进制通信协议
 
 内容脚本与 WASM 核心之间通过 `WebAssembly.Memory` 线性内存字节块传递编码模型与解码方案：
 
-- **头部**：magic 标识与协议版本号（支持解析 `1`、`2`、`3`）。未知版本、截断输入、声明长度越界或解码后存在未消费的尾随多余字节一律拒收。
+- **头部**：magic 标识与协议版本号（支持解析 `1`、`2`、`3`、`4`）。未知版本、截断输入、声明长度越界或解码后存在未消费的尾随多余字节一律拒收。
 - **头部数值配置**：币种缩放与税率基点、免税上限、标准免邮门槛、运费、活动免邮门槛等以整数/浮点定长写入；逐商品含件数、原价/基准微金额或行阶梯（`baseRule.steps` 上限 16 档）、flags（bit 0 = `isSpecial`，bit 1 = 显式 `qual`）。
-- **Profile 主段**：折扣模式标志、门槛、阶梯数组（百分比基点与最小门槛）、逐商品单价/适用性位图、使用次数上限与首单标志等。
-- **v2 尾部**：每个 profile 追加两个 `u32`：`fixedOffMinor`、`capMinor`。
-- **v3 尾部**：在 v2 尾部之后追加 `n_items × f64` 的 `qualUnitPrice`（非有限值编码为不覆盖标记，由接收端按默认单价处理）。
-- 扩展侧编码入口统一走当前版本（v3），因此 JS 求解与 WASM 求解读到的活动小计基数完全一致。
+- **Profile 主段**：首字节 `flags`：`1=rateModel`、`2=discountBase=='base'`、`4=firstOrderOnly`、`8=codeFreeShip`（v4 启用，旧解码器只读低 3 位天然忽略该位），随后为门槛、阶梯数组（百分比基点与最小门槛）、逐商品单价/适用性位图、使用次数上限等。
+- **v2 尾部**：每个 profile 追加两个 `u32`：`fixedOffMinor`、`capMinor`（`version >= 2` 读取）。
+- **v3 尾部**：`n_items × f64` 的 `qualUnitPrice`（`version >= 3` 读取，非有限值编码为不覆盖标记）。
+- **v4 尾部**：`n_items × f64` 的 `unitWeightKg`（NaN/非正值表示未知重量）+ 2 个 `f64`：`shipMaxWeightKg`、`shipMaxAmount`（`0` 表示不限制）。
+- 扩展侧编码入口统一写 `version = 4`，WASM 解析端兼容 `1`～`4`，因此 JS 求解与 WASM 求解在活动小计基数、券助免邮与承运上限约束上完全一致。
 
 ## 5. 求解器设计
 

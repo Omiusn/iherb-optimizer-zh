@@ -1,0 +1,225 @@
+{
+ "currencyCode": "CNY",
+ "languageCode": "zh-CN",
+ "country": {
+  "countryCode": "CN"
+ },
+ "subTotal": "¥209.30",
+ "subTotalRawAmount": 209.3,
+ "adjustedSubTotal": "¥131.25",
+ "adjustedSubTotalRawAmount": 131.25,
+ "orderTotal": null,
+ "orderTotalAmount": 149.21,
+ "cartTotal": "¥149.21",
+ "shippingTotal": "¥33.06",
+ "shippingTotalDecimal": 33.06,
+ "freeShippingLocalCurrencyThreshold": 288,
+ "freeShippingRatio": 45,
+ "freeShippingGap": "¥156.75",
+ "proceedToCheckout": true,
+ "weightTotalKg": "0.38",
+ "weightTotal": "0.83",
+ "promoCode": null,
+ "appliedCouponCodeType": 1,
+ "orderDiscount": {
+  "couponCode": "YR26END",
+  "couponCodeType": 1,
+  "discountText": "YR26END 已使用",
+  "discountMessage": "使用 25% 折扣，节省 <b>¥9.45</b> ！",
+  "codeStateDisplayText": "已生效",
+  "rawAmount": 9.45,
+  "appliedToProductsCount": 1,
+  "appliedToProducts": "已应用到 1 个商品",
+  "validApplied": true,
+  "notApplicable": false,
+  "discountMessageToolTip": {
+   "title": "不符合资格的商品",
+   "contents": [
+    {
+     "text": "CGN02104: 已套用更优惠的折扣码。",
+     "textKey": "IDS_PROMO_V3_BETTER_DISC_APPLIED_TOOLTIP",
+     "subTitle": "CGN02104"
+    },
+    {
+     "text": "CGN01905: 已套用更优惠的折扣码。",
+     "textKey": "IDS_PROMO_V3_BETTER_DISC_APPLIED_TOOLTIP",
+     "subTitle": "CGN01905"
+    },
+    {
+     "text": "LKN02089: 已套用更优惠的折扣码。",
+     "textKey": "IDS_PROMO_V3_BETTER_DISC_APPLIED_TOOLTIP",
+     "subTitle": "LKN02089"
+    }
+   ]
+  }
+ },
+ "invalidPromoCodeMessage": null,
+ "cartDiscount": [
+  {
+   "discountType": 50,
+   "discountValue": 25,
+   "discountValueType": 0,
+   "discountMessage": "使用 25% 折扣，节省 <b>¥9.45</b> ！",
+   "eligibleMessage": null
+  }
+ ],
+ "autoPromoCode": null,
+ "promoProgressBar": null,
+ "dutyAndTax": {
+  "dutiesAndTaxes": {
+   "content": "-¥15.10 （免税）",
+   "discountAmount": 15.1,
+   "rawAmount": 0
+  }
+ },
+ "taxFreeLocalCurrencyThreshold": null,
+ "shippingMethodList": [
+  {
+   "serviceId": "402",
+   "isSelected": true,
+   "isFree": false,
+   "availableStatus": 0,
+   "shippingFreeDisplayName": null,
+   "freeShippingLocalCurrencyThreshold": "288",
+   "shippingCost": {
+    "rawAmount": 33.06
+   },
+   "shippingRules": [
+    "<span class='free-shipping'><span style='color: #2C7500;'><strong>订单满 ¥288.00 免运费</strong></span></span>"
+   ],
+   "additionalInfoList": [
+    "<span class=\"additional-info\">全程跟踪。不超过 ¥1,744.90 以及 20 磅（9.07 公斤）。<br><strong>在中国海关清关时需要身份证复印件。为了避免清关延误，</strong> <a href=\"https://hk.sf-express.com/hk/sc/clearance?type=upload\">请点此前往顺丰上传</a></span>"
+   ]
+  }
+ ],
+ "lineItems": [
+  {
+   "productId": 32041,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "膨化谷物零食，8 个月以上，草莓苹果味，1.48 盎司（42 克）",
+   "brandName": "Gerber",
+   "brandCode": "GBR",
+   "partNumber": "GBR-04520",
+   "listPrice": "¥37.81",
+   "listPriceRawAmount": 37.81,
+   "priceRawAmount": 28.36,
+   "adjustedTotal": "¥28.36",
+   "adjustedTotalRawAmount": 28.36,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [
+    {
+     "discountType": 50,
+     "discountValue": 25,
+     "discountValueType": 0,
+     "amount": 9.45,
+     "discountDisplayType": "YR26END",
+     "discountedQuantity": 1
+    }
+   ],
+   "productInfo": {
+    "weightKg": "0.22",
+    "weight": "0.48",
+    "brandCode": "GBR",
+    "partNumber": "GBR-04520"
+   }
+  },
+  {
+   "productId": 109655,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "菠萝蛋白酶，625 毫克，30 粒素食胶囊",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "CGN-02104",
+   "listPrice": "¥57.00",
+   "listPriceRawAmount": 57,
+   "priceRawAmount": 34.2,
+   "adjustedTotal": "¥34.20",
+   "adjustedTotalRawAmount": 34.2,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [
+    {
+     "discountType": 1,
+     "discountValue": 40,
+     "discountValueType": 0,
+     "amount": 22.8,
+     "discountDisplayType": "特价",
+     "discountedQuantity": 1
+    }
+   ],
+   "productInfo": {
+    "weightKg": "0.05",
+    "weight": "0.1",
+    "brandCode": "CGN",
+    "partNumber": "CGN-02104"
+   }
+  },
+  {
+   "productId": 103278,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "苹果醋，60 粒素食胶囊（每粒 450 毫克）",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "CGN-01905",
+   "listPrice": "¥45.75",
+   "listPriceRawAmount": 45.75,
+   "priceRawAmount": 27.45,
+   "adjustedTotal": "¥27.45",
+   "adjustedTotalRawAmount": 27.45,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [
+    {
+     "discountType": 1,
+     "discountValue": 40,
+     "discountValueType": 0,
+     "amount": 18.3,
+     "discountDisplayType": "特价",
+     "discountedQuantity": 1
+    }
+   ],
+   "productInfo": {
+    "weightKg": "0.07",
+    "weight": "0.16",
+    "brandCode": "CGN",
+    "partNumber": "CGN-01905"
+   }
+  },
+  {
+   "productId": 108265,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "优效维生素 B 复合物，含甲基叶酸和甲基 B12，30 粒素食胶囊",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "LKN-02089",
+   "listPrice": "¥68.74",
+   "listPriceRawAmount": 68.74,
+   "priceRawAmount": 41.24,
+   "adjustedTotal": "¥41.24",
+   "adjustedTotalRawAmount": 41.24,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [
+    {
+     "discountType": 1,
+     "discountValue": 40,
+     "discountValueType": 0,
+     "amount": 27.5,
+     "discountDisplayType": "特价",
+     "discountedQuantity": 1
+    }
+   ],
+   "productInfo": {
+    "weightKg": "0.05",
+    "weight": "0.1",
+    "brandCode": "CGN",
+    "partNumber": "LKN-02089"
+   }
+  }
+ ]
+}

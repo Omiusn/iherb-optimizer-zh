@@ -312,19 +312,203 @@
   }
 
   // 将完整购物车 JSON 压缩为可安全传回内容脚本的精简结构
+  function moneyRound2(v) {
+    return Math.round((Number(v) || 0) * 100) / 100;
+  }
+
+  // 纯函数：判断应用拆分后的结果是否需要回滚（供 applySpec 与离线单测复用）
+  function shouldRollbackApplyResult(ctx) {
+    const c = ctx || {};
+    const reasons = [];
+    const errors = Array.isArray(c.errors) ? c.errors : [];
+    const missing = Array.isArray(c.missing) ? c.missing : [];
+    const extra = Array.isArray(c.extra) ? c.extra : [];
+    if (!c.cart) reasons.push('应用后无法读取购物车状态');
+    if (missing.length > 0 || extra.length > 0) reasons.push('部分商品数量与拆分目标不一致');
+    for (const e of errors) if (e) reasons.push(String(e));
+    if (c.wantedCode) {
+      if (!c.codeResult || c.codeResult.validApplied !== true) {
+        const msg = c.codeResult && c.codeResult.message ? `：${c.codeResult.message}` : '';
+        const r = `优惠码 ${c.wantedCode} 未生效${msg}`;
+        if (!reasons.some((x) => x.includes('未生效'))) reasons.push(r);
+      }
+    } else if (c.codeRemovedOk === false) {
+      reasons.push('原计划不用券但清除优惠码失败');
+    }
+    const cart = c.cart || {};
+    const finalTotal = cart.orderTotalAmount != null && Number.isFinite(Number(cart.orderTotalAmount))
+      ? Number(cart.orderTotalAmount)
+      : (cart.cartTotal != null && Number.isFinite(Number(cart.cartTotal)) ? Number(cart.cartTotal) : null);
+    const expTotal = c.expectedTotal != null && Number.isFinite(Number(c.expectedTotal)) && Number(c.expectedTotal) > 0
+      ? Number(c.expectedTotal) : null;
+    const beforeTotal = c.beforeCartTotal != null && Number.isFinite(Number(c.beforeCartTotal)) && Number(c.beforeCartTotal) > 0
+      ? Number(c.beforeCartTotal) : null;
+    if (finalTotal != null && expTotal != null) {
+      const tol = Math.max(0.5, expTotal * 0.02);
+      if (finalTotal > expTotal + tol) {
+        reasons.push(`接口实测实付 ¥${finalTotal.toFixed(2)} 高于预测 ¥${expTotal.toFixed(2)}（超出容差）`);
+      }
+    }
+    if (finalTotal != null && beforeTotal != null && expTotal != null && expTotal < beforeTotal - 0.05 && finalTotal >= beforeTotal - 0.005) {
+      reasons.push(`应用后实付 ¥${finalTotal.toFixed(2)} 不比当前原购物车实付 ¥${beforeTotal.toFixed(2)} 更低，拆分无收益`);
+    }
+    const uniq = [];
+    for (const r of reasons) if (!uniq.includes(r)) uniq.push(r);
+    return { rollback: uniq.length > 0, reasons: uniq };
+  }
+
+  // 事务回滚：恢复全部原商品数量与原优惠码；绝不调用 removeFromSaved（不删用户原有稍后购买记录）
+  async function rollbackApplySnapshot(snap) {
+    const rbErrors = [];
+    const rbNotes = [];
+    const origList = snap.origList || [];
+
+    const readCurMap = async () => {
+      const st = await fetchCartState();
+      if (!st.ok || !st.cart) return { ok: false, map: new Map(), cart: null };
+      const map = new Map();
+      for (const l of getLineItems(st.cart)) {
+        const pid = lineProductId(l);
+        if (pid == null) continue;
+        map.set(String(pid), (map.get(String(pid)) || 0) + (Number(l.quantity) || 0));
+      }
+      return { ok: true, map, cart: st.cart };
+    };
+
+    // 1) 已不在购物车里的原商品：先从稍后购买加回；加不回则用商品加购接口兜底补齐
+    let cur1 = await readCurMap();
+    const missingPids = origList
+      .filter((o) => !(cur1.map.get(o.key) > 0))
+      .map((o) => o.pid);
+    if (missingPids.length > 0) {
+      await runForEach(missingPids, (ids) => addBackFromSaved(ids), () => {});
+      await sleep(500);
+      cur1 = await readCurMap();
+      const stillMissing = origList.filter((o) => !(cur1.map.get(o.key) > 0));
+      for (const o of stillMissing) {
+        try { await addBackFromSaved([o.pid]); } catch {}
+      }
+      if (stillMissing.length > 0) {
+        await sleep(400);
+        cur1 = await readCurMap();
+      }
+    }
+
+    // 2) 把所有原商品数量精确恢复为 origQty；仍不在车里的尝试接口加购
+    cur1 = await readCurMap();
+    for (const o of origList) {
+      const nowQ = cur1.map.get(o.key) || 0;
+      if (nowQ !== o.qty) {
+        if (nowQ === 0) {
+          const ar = await apiRequestWithRetry('POST', cartUrl('/catalog/lineItems'), {
+            lineItems: [{ productId: o.pid, quantity: o.qty }],
+          });
+          if (!ar.ok) {
+            await sleep(300);
+            await apiRequestWithRetry('POST', cartUrl('/catalog/lineItems'), {
+              lineItems: [{ productId: o.pid, quantity: o.qty }],
+            });
+          }
+          await sleep(450);
+        } else {
+          const pr = await putQuantity(o.pid, o.qty);
+          if (!pr.ok || Number(pr.actualQty) !== o.qty) {
+            await sleep(350);
+            const pr2 = await putQuantity(o.pid, o.qty);
+            if (!pr2.ok) rbErrors.push(`回滚恢复商品 ${o.pid} 数量失败`);
+          }
+          await sleep(QTY_GAP_MS);
+        }
+      }
+    }
+
+    // 3) 恢复原优惠码（严格 validApplied 核验）或恢复为无券
+    if (snap.origCode) {
+      let okCode = false;
+      for (let i = 0; i < 2; i++) {
+        try {
+          const c = await applyCouponCode(snap.origCode, snap.origCodeType != null ? snap.origCodeType : undefined);
+          if (c.ok && c.applied && (c.applied.validApplied === true || (snap.origCodeType === 2 && Number(c.applied.couponCodeType) === 2))) {
+            okCode = true;
+            break;
+          }
+        } catch {}
+        await sleep(300);
+      }
+      if (!okCode) rbErrors.push(`原优惠码 ${snap.origCode} 自动恢复失败，请手动重新输入`);
+    } else {
+      try {
+        const rm = await removeCoupon();
+        if (!rm.ok) {
+          const rm2 = await removeCoupon();
+          if (!rm2.ok) rbErrors.push('回滚清理试单优惠码失败');
+        }
+      } catch { rbErrors.push('回滚清理试单优惠码异常'); }
+    }
+    await sleep(350);
+
+    // 4) 最终复核数量与优惠码
+    const fin = await fetchCartState();
+    let finalCart = fin.ok ? fin.cart : null;
+    if (!finalCart) {
+      rbErrors.push('回滚后读取购物车失败');
+    } else {
+      const finMap = new Map();
+      for (const l of getLineItems(finalCart)) {
+        const pid = lineProductId(l);
+        if (pid == null) continue;
+        finMap.set(String(pid), (finMap.get(String(pid)) || 0) + (Number(l.quantity) || 0));
+      }
+      for (const o of origList) {
+        if ((finMap.get(o.key) || 0) !== o.qty) rbErrors.push(`回滚后商品 ${o.pid} 数量仍为 ${finMap.get(o.key) || 0}（原 ${o.qty}）`);
+      }
+      const odF = finalCart.orderDiscount || null;
+      if (snap.origCode) {
+        const odOk = odF && String(odF.couponCode || '').trim().toUpperCase() === snap.origCode
+          && (odF.validApplied === true || Number(odF.couponCodeType) === 2 || Number(finalCart.appliedCouponCodeType) === 2);
+        if (!odOk) rbErrors.push('回滚后原优惠码复核未生效');
+      } else if (odF && odF.validApplied === true && Number(odF.couponCodeType) !== 2 && Number(finalCart.appliedCouponCodeType) !== 2) {
+        rbErrors.push('回滚后仍有残留手工优惠码');
+      }
+    }
+    if (snap.hadMovedOrParked) {
+      rbNotes.push('商品数量和原优惠码已还原；为防误删您的原有「稍后购买」商品，回滚未自动删除稍后购买记录，如有重复暂存项可在购物车页稍后购买列表手动移除');
+    }
+    return { rolledBackOk: rbErrors.length === 0, rbErrors, rbNotes, finalCart };
+  }
+
   function compactCart(cart) {
     if (!cart || typeof cart !== 'object') return null;
     const li = getLineItems(cart);
     const duty = cart.dutyAndTax && cart.dutyAndTax.dutiesAndTaxes ? cart.dutyAndTax.dutiesAndTaxes : null;
-    const sm = Array.isArray(cart.shippingMethodList) && cart.shippingMethodList[0] ? cart.shippingMethodList[0] : null;
+    const smList = Array.isArray(cart.shippingMethodList) ? cart.shippingMethodList.filter(Boolean) : [];
+    const sm = smList.find((m) => m && m.isSelected) || smList[0] || null;
     const od = cart.orderDiscount || null;
     const numOrNull = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
     const thFromCart = numOrNull(cart.freeShippingLocalCurrencyThreshold);
     const thFromSm = sm ? numOrNull(sm.freeShippingLocalCurrencyThreshold) : null;
     const firstLine = li[0] || null;
-    const isFreeShip = sm && typeof sm.isFree === 'boolean'
+    // 超重/超承运金额上限时 shippingTotalDecimal 会返回 0，但配送方式不可用（unavailNotes 非空或 availableStatus 非 0），绝不能当成免邮！
+    const smUnavailable = !!(sm && (
+      sm.unavailNotes != null ||
+      (sm.availableStatus != null && Number(sm.availableStatus) !== 0)
+    ));
+    const isFreeShip = !smUnavailable && (sm && typeof sm.isFree === 'boolean'
       ? sm.isFree
-      : (numOrNull(cart.shippingTotalDecimal) === 0 && li.length > 0);
+      : (numOrNull(cart.shippingTotalDecimal) === 0 && li.length > 0));
+    const stripHtml = (x) => String(x == null ? '' : x).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const smReasons = sm && sm.unavailNotes && Array.isArray(sm.unavailNotes.reasons)
+      ? sm.unavailNotes.reasons.map(stripHtml).filter(Boolean) : [];
+    const smTexts = [];
+    if (sm) {
+      if (Array.isArray(sm.shippingRules)) smTexts.push(...sm.shippingRules.map(stripHtml).filter(Boolean));
+      if (Array.isArray(sm.additionalInfoList)) smTexts.push(...sm.additionalInfoList.map(stripHtml).filter(Boolean));
+    }
+    const odEs = od && od.eligibleSubtotal && typeof od.eligibleSubtotal === 'object'
+      ? od.eligibleSubtotal.amount : (od ? od.eligibleSubtotalRawAmount : null);
+    const odEligibleSub = typeof odEs === 'string'
+      ? (Number(odEs.replace(/[^0-9.]/g, '')) || null)
+      : numOrNull(odEs);
     return {
       currencyCode: cart.currencyCode || inferCurrencyCode(cart, sm, firstLine),
       country: cart.country && cart.country.countryCode ? String(cart.country.countryCode) : '',
@@ -340,8 +524,13 @@
       shippingFreeDisplayName: sm && sm.shippingFreeDisplayName ? String(sm.shippingFreeDisplayName) : null,
       freeShippingRatio: numOrNull(cart.freeShippingRatio),
       freeShippingThreshold: (thFromCart && thFromCart > 0) ? thFromCart : ((thFromSm && thFromSm > 0) ? thFromSm : null),
-      shippingFee: sm && sm.shippingCost ? numOrNull(sm.shippingCost.rawAmount) : numOrNull(cart.shippingTotalDecimal),
-      promoCode: cart.promoCode || (od && od.couponCode) || null,
+      shippingFee: smUnavailable ? null : (sm && sm.shippingCost ? numOrNull(sm.shippingCost.rawAmount) : numOrNull(cart.shippingTotalDecimal)),
+      shippingUnavailable: smUnavailable,
+      proceedToCheckout: typeof cart.proceedToCheckout === 'boolean' ? cart.proceedToCheckout : null,
+      weightKg: numOrNull(cart.weightTotalKg),
+      shippingLimitReasons: smReasons.join(' ｜ ').slice(0, 500),
+      shippingAdditionalText: smTexts.join(' ').slice(0, 600),
+      promoCode: (Number(cart.appliedCouponCodeType) === 3 && (!od || od.validApplied !== true)) ? null : (cart.promoCode || (od && od.couponCode) || null),
       promoCodeType: od && od.couponCodeType != null
         ? Number(od.couponCodeType)
         : (cart.appliedCouponCodeType === 1 || cart.appliedCouponCodeType === 2 ? Number(cart.appliedCouponCodeType) : null),
@@ -357,6 +546,10 @@
         tooltipTitle: od.discountMessageToolTip && od.discountMessageToolTip.title ? od.discountMessageToolTip.title : '',
         tooltipTexts: od.discountMessageToolTip && Array.isArray(od.discountMessageToolTip.contents)
           ? od.discountMessageToolTip.contents.map((c) => c.text || c.textKey || '').filter(Boolean).join('；').slice(0, 300)
+          : '',
+        eligibleSubtotal: odEligibleSub,
+        reasonKeys: od.discountMessageToolTip && Array.isArray(od.discountMessageToolTip.contents)
+          ? od.discountMessageToolTip.contents.map((c) => c.textKey || '').filter(Boolean).join(' ').slice(0, 200)
           : '',
       } : null,
       invalidPromoCodeMessage: cart.invalidPromoCodeMessage || null,
@@ -397,6 +590,10 @@
           brandName: l.brandName || info.brandName || '',
           brandCode: l.brandCode || prod.brandCode || '',
           partNumber: l.partNumber || info.partNumber || prod.partNumber || '',
+          // productInfo.weightKg 为单件公斤数（productInfo.weight 为磅数），转公斤兜底，缺省为 null 不约束
+          unitWeightKg: numOrNull(info.weightKg) != null
+            ? numOrNull(info.weightKg)
+            : (numOrNull(info.weight) != null ? moneyRound2(numOrNull(info.weight) / 2.20462262) : null),
           listPrice: numOrNull(l.listPriceRawAmount) || 0,
           priceRawAmount: numOrNull(l.priceRawAmount) || 0,
           adjustedTotal: numOrNull(l.adjustedTotalRawAmount) || 0,
@@ -565,6 +762,7 @@
   // spec.items: [{ productId, quantity, currentQty }]
   //   quantity > 0：该拆单要购买的数量；quantity === 0：移出购物车（暂存到「稍后购买」）
   // spec.code: 该拆单选定的优惠码（可空；为空时移除当前优惠码）
+  try { window.__applySpecPureTest = { shouldRollbackApplyResult, compactCart }; } catch {}
   async function applySpec(spec) {
     const errors = [];
     const qtyResults = [];
@@ -613,6 +811,36 @@
     const items = Array.from(itemMap.values());
     const startedAt = Date.now();
     const deadlineExceeded = () => Date.now() - startedAt > MUTATION_DEADLINE_MS;
+
+    // 0) 开始前快照原购物车（读取失败则不动车，绝不盲改）
+    const beforeState = await fetchCartState();
+    if (!beforeState.ok || !beforeState.cart) {
+      errors.push(`拆分前读取购物车失败，未执行任何修改：${beforeState.reason || beforeState.status || '未知原因'}`);
+      return emptyResult({ errors });
+    }
+    const origLineList = getLineItems(beforeState.cart);
+    const origListMap = new Map();
+    for (const l of origLineList) {
+      const pid = lineProductId(l);
+      if (pid == null) continue;
+      const k = String(pid);
+      origListMap.set(k, (origListMap.get(k) || 0) + (Number(l.quantity) || 0));
+    }
+    const origList = [];
+    for (const [key, qty] of origListMap.entries()) {
+      origList.push({ key, pid: toProductId(key) != null ? toProductId(key) : key, qty });
+    }
+    const bOd = beforeState.cart.orderDiscount || null;
+    const bRootCt = beforeState.cart.appliedCouponCodeType != null ? Number(beforeState.cart.appliedCouponCodeType) : null;
+    const origCode = origList.length >= 0 && (
+      bRootCt === 1 || bRootCt === 2 || (bOd && bOd.validApplied === true && bRootCt !== 3)
+    ) && bOd && bOd.couponCode ? String(bOd.couponCode).trim().toUpperCase() : null;
+    const origCodeType = origCode
+      ? (bOd.couponCodeType != null ? Number(bOd.couponCodeType) : (bRootCt === 2 ? 2 : 1))
+      : null;
+    const beforeCartTotal = beforeState.cart.orderTotalAmount != null && Number.isFinite(Number(beforeState.cart.orderTotalAmount))
+      ? Number(beforeState.cart.orderTotalAmount)
+      : (beforeState.cart.cartTotal != null && Number.isFinite(Number(beforeState.cart.cartTotal)) ? Number(beforeState.cart.cartTotal) : null);
 
     // 1) 调整拆单内商品数量
     for (const it of items) {
@@ -716,7 +944,7 @@
     if (deadlineExceeded()) {
       errors.push('操作耗时过长，已跳过优惠码处理，请刷新页面核对购物车');
     } else if (wantedCode) {
-      const c = await applyCouponCode(wantedCode);
+      const c = await applyCouponCode(wantedCode, spec.codeType != null ? Number(spec.codeType) : undefined);
       if (!c.ok) {
         errors.push(`优惠码 ${wantedCode} 应用失败：${c.reason || c.status}`);
         codeResult = { code: wantedCode, validApplied: false, rawAmount: 0, message: c.reason || '' };
@@ -772,8 +1000,46 @@
     if (missing.length > 0) errors.push(`以下商品数量与目标不一致：${missing.join('、')}`);
     if (extra.length > 0) errors.push(`以下商品本应移出购物车但仍存在：${extra.join('、')}`);
 
+    const rbCheck = shouldRollbackApplyResult({
+      wantedCode,
+      codeResult,
+      errors,
+      missing,
+      extra,
+      cart,
+      expectedTotal: spec.expectedTotal,
+      beforeCartTotal,
+    });
+    if (rbCheck.rollback) {
+      const rb = await rollbackApplySnapshot({
+        origList,
+        origCode,
+        origCodeType,
+        hadMovedOrParked: movedOut.length > 0 || actualParkedSurplus.length > 0,
+      });
+      const finalOk = rb.rolledBackOk;
+      return {
+        ok: false,
+        rolledBack: true,
+        rolledBackOk: finalOk,
+        rollbackReasons: rbCheck.reasons,
+        rollbackErrors: rb.rbErrors,
+        rollbackNotes: rb.rbNotes,
+        errors: Array.from(new Set(errors.concat(rbCheck.reasons))),
+        qtyResults,
+        missing,
+        extra,
+        movedOut: movedOut.map(String),
+        parkedSurplus: actualParkedSurplus.map(String),
+        savedOk: Array.from(new Set(savedOkList)).map(String),
+        codeResult,
+        cart: compactCart(rb.finalCart || cart),
+      };
+    }
+
     return {
       ok: errors.length === 0 && missing.length === 0 && extra.length === 0 && !!cart,
+      rolledBack: false,
       errors,
       qtyResults,
       missing,
@@ -1027,6 +1293,8 @@
           if (!Number.isInteger(c) || c < 0 || c > 9999) return '当前数量无效';
         }
       }
+      if (spec.expectedTotal != null && (!Number.isFinite(Number(spec.expectedTotal)) || Number(spec.expectedTotal) < 0)) return '预期实付金额无效';
+      if (spec.codeType != null && Number(spec.codeType) !== 1 && Number(spec.codeType) !== 2) return '优惠码类型无效';
       return null;
     }
     if (type === 'restore') {

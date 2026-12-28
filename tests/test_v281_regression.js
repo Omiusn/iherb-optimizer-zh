@@ -367,7 +367,7 @@ test('GOLDCN fixture：promoCode/promoCodeType 读取正确，type 50 变化不�
 // =====================================================================
 // 4. 协议 v3 编码 + WASM 解码对拍（含 qualUnitPrice 覆盖、v1/v2 向后兼容、坏包拒收）
 // =====================================================================
-test('协议 v3：encodeModelBinary 写版本 3 且尾部带 n_items f64 qualUnitPrice；WASM 与 JS 结果一致', async () => {
+test('协议 v4（向后兼容 v3）：encodeModelBinary 写版本 4 且含 v3 qualUnitPrice 尾与 v4 重量/上限尾；WASM 与 JS 结果一致', async () => {
   const { api } = createCombinedSandbox({});
   api.getState().currencyCode = 'CNY';
   const mkIt = (id, listUnit, baseUnit, qty, extra) => Object.assign({
@@ -386,7 +386,10 @@ test('协议 v3：encodeModelBinary 写版本 3 且尾部带 n_items f64 qualUni
   const buf = api.encodeModelBinary(model);
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   assert.strictEqual(Buffer.from(buf.slice(0, 8)).toString('ascii'), 'IHOPT001');
-  assert.strictEqual(dv.getUint32(8, true), 3, '协议版本号写 3');
+  assert.strictEqual(dv.getUint32(8, true), 4, '协议版本号写 4');
+  // v3 兼容：截去 v4 尾部 (n_items*8 + 16) 字节并将版本字节改 3，必须仍是合法 v3 且 WASM 可正常解码求解
+  const v3Compat = buf.slice(0, buf.length - (items.length * 8 + 16));
+  new DataView(v3Compat.buffer, v3Compat.byteOffset).setUint32(8, 3, true);
   assert.ok(buf.length >= items.length * 8, '尾部含 qualUnitPrice 区');
 
   // 直接 WASM 原始调用检查状态字节 + decodePlanBinary 与 JS optimizePartition 对拍
@@ -401,7 +404,8 @@ test('协议 v3：encodeModelBinary 写版本 3 且尾部带 n_items f64 qualUni
     } finally { try { ex.dealloc(ptr, bytes.length); } catch {} }
   };
   const w = solveRaw(buf);
-  assert.strictEqual(w.status, 0, 'WASM 解码 v3 成功');
+  assert.strictEqual(w.status, 0, 'WASM 解码 v4 成功');
+  assert.strictEqual(solveRaw(v3Compat).status, 0, 'WASM 向后兼容解码 v3 包成功');
   const dec = api.decodePlanBinary(w.out, items.length);
   const jsPlan = api.optimizePartition(model);
   const evalPlanTotal = (orders) => {

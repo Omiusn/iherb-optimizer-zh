@@ -1,0 +1,141 @@
+{
+ "currencyCode": "CNY",
+ "languageCode": "zh-CN",
+ "country": {
+  "countryCode": "CN"
+ },
+ "subTotal": "¥160.67",
+ "subTotalRawAmount": 160.67,
+ "adjustedSubTotal": "¥120.50",
+ "adjustedSubTotalRawAmount": 120.5,
+ "orderTotal": null,
+ "orderTotalAmount": 106.64,
+ "cartTotal": "¥106.64",
+ "shippingTotal": "免费",
+ "shippingTotalDecimal": 0,
+ "freeShippingLocalCurrencyThreshold": 288,
+ "freeShippingRatio": 100,
+ "freeShippingGap": null,
+ "proceedToCheckout": true,
+ "weightTotalKg": "0.39",
+ "weightTotal": "0.86",
+ "promoCode": null,
+ "appliedCouponCodeType": 1,
+ "orderDiscount": {
+  "couponCode": "YR26END",
+  "couponCodeType": 1,
+  "discountText": "YR26END 已使用",
+  "discountMessage": "使用 25% 折扣，节省 <b>¥40.17</b> ！",
+  "codeStateDisplayText": "已生效",
+  "rawAmount": 40.17,
+  "appliedToProductsCount": 2,
+  "appliedToProducts": "已应用到 2 个商品",
+  "validApplied": true,
+  "notApplicable": false
+ },
+ "invalidPromoCodeMessage": null,
+ "cartDiscount": [
+  {
+   "discountType": 50,
+   "discountValue": 25,
+   "discountValueType": 0,
+   "discountMessage": "使用 25% 折扣，节省 <b>¥40.17</b> ！",
+   "eligibleMessage": null
+  }
+ ],
+ "autoPromoCode": null,
+ "promoProgressBar": null,
+ "dutyAndTax": {
+  "dutiesAndTaxes": {
+   "content": "-¥13.86 （免税）",
+   "discountAmount": 13.86,
+   "rawAmount": 0
+  }
+ },
+ "taxFreeLocalCurrencyThreshold": null,
+ "shippingMethodList": [
+  {
+   "serviceId": "402",
+   "isSelected": true,
+   "isFree": true,
+   "availableStatus": 0,
+   "shippingFreeDisplayName": "免费运送",
+   "freeShippingLocalCurrencyThreshold": "288",
+   "shippingCost": {
+    "rawAmount": 0
+   },
+   "shippingRules": [
+    "<span class='free-shipping'><span style='color: #2C7500;'><strong>订单满 ¥288.00 免运费</strong></span></span>"
+   ],
+   "additionalInfoList": [
+    "<span class=\"additional-info\">全程跟踪。不超过 ¥1,744.90 以及 20 磅（9.07 公斤）。<br><strong>在中国海关清关时需要身份证复印件。为了避免清关延误，</strong> <a href=\"https://hk.sf-express.com/hk/sc/clearance?type=upload\">请点此前往顺丰上传</a></span>"
+   ]
+  }
+ ],
+ "lineItems": [
+  {
+   "productId": 69569,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "维生素 C 软糖，含来自全 β-胡萝卜素的维生素 A，橙味，90 粒素食软糖",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "CGN-01092",
+   "listPrice": "¥96.19",
+   "listPriceRawAmount": 96.19,
+   "priceRawAmount": 72.14,
+   "adjustedTotal": "¥72.14",
+   "adjustedTotalRawAmount": 72.14,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [
+    {
+     "discountType": 50,
+     "discountValue": 25,
+     "discountValueType": 0,
+     "amount": 24.05,
+     "discountDisplayType": "YR26END",
+     "discountedQuantity": 1
+    }
+   ],
+   "productInfo": {
+    "weightKg": "0.30",
+    "weight": "0.66",
+    "brandCode": "CGN",
+    "partNumber": "CGN-01092"
+   }
+  },
+  {
+   "productId": 96338,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "维生素 C，Quali®-C，1,000 毫克，60 粒素食胶囊",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "LKN-01409",
+   "listPrice": "¥64.48",
+   "listPriceRawAmount": 64.48,
+   "priceRawAmount": 48.36,
+   "adjustedTotal": "¥48.36",
+   "adjustedTotalRawAmount": 48.36,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [
+    {
+     "discountType": 50,
+     "discountValue": 25,
+     "discountValueType": 0,
+     "amount": 16.12,
+     "discountDisplayType": "YR26END",
+     "discountedQuantity": 1
+    }
+   ],
+   "productInfo": {
+    "weightKg": "0.09",
+    "weight": "0.2",
+    "brandCode": "CGN",
+    "partNumber": "LKN-01409"
+   }
+  }
+ ]
+}

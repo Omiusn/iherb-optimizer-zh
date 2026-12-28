@@ -1,0 +1,161 @@
+{
+ "currencyCode": "CNY",
+ "languageCode": "zh-CN",
+ "country": {
+  "countryCode": "CN"
+ },
+ "subTotal": "¥3,503.76",
+ "subTotalRawAmount": 3503.76,
+ "adjustedSubTotal": "¥3,503.76",
+ "adjustedSubTotalRawAmount": 3503.76,
+ "orderTotal": null,
+ "orderTotalAmount": 3503.76,
+ "cartTotal": "¥3,503.76",
+ "shippingTotal": "不可用",
+ "shippingTotalDecimal": 0,
+ "freeShippingLocalCurrencyThreshold": null,
+ "freeShippingRatio": 0,
+ "freeShippingGap": null,
+ "proceedToCheckout": false,
+ "weightTotalKg": "9.94",
+ "weightTotal": "21.92",
+ "promoCode": null,
+ "appliedCouponCodeType": 3,
+ "orderDiscount": null,
+ "invalidPromoCodeMessage": null,
+ "cartDiscount": [],
+ "autoPromoCode": null,
+ "promoProgressBar": {
+  "code": "GOLDCN",
+  "message": "应用折扣码 GOLDCN 立享 10% 优惠！",
+  "tooltip": "使用 GOLDCN，订单满 ¥500.00 即享 10% 优惠。",
+  "ratio": 100
+ },
+ "dutyAndTax": {
+  "dutiesAndTaxes": {
+   "content": "已完税",
+   "discountAmount": null,
+   "rawAmount": 0
+  }
+ },
+ "taxFreeLocalCurrencyThreshold": null,
+ "shippingMethodList": [
+  {
+   "serviceId": "402",
+   "isSelected": true,
+   "isFree": false,
+   "availableStatus": 1,
+   "shippingFreeDisplayName": null,
+   "freeShippingLocalCurrencyThreshold": "288",
+   "shippingCost": {
+    "rawAmount": 0
+   },
+   "shippingRules": [
+    "<span class='free-shipping'><span style='color: #2C7500;'><strong>订单满 ¥288.00 免运费</strong></span></span>"
+   ],
+   "additionalInfoList": [
+    "<span class=\"additional-info\">全程跟踪。不超过 ¥1,744.90 以及 20 磅（9.07 公斤）。<br><strong>在中国海关清关时需要身份证复印件。为了避免清关延误，</strong> <a href=\"https://hk.sf-express.com/hk/sc/clearance?type=upload\">请点此前往顺丰上传</a></span>"
+   ],
+   "unavailNotes": {
+    "reasons": [
+     "订单总金额已经超出承运商的金额限制 ¥1,758.86。",
+     "您购物车的总重量已超过了所选运送方式对每张订单设定的 9.07 公斤上限。"
+    ]
+   }
+  }
+ ],
+ "lineItems": [
+  {
+   "productId": 76479,
+   "quantity": 3,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "Sport，分离乳清蛋白，原味，5 磅（2.27 千克）",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "CGN-01167",
+   "listPrice": "¥790.01",
+   "listPriceRawAmount": 790.01,
+   "priceRawAmount": 790.01,
+   "adjustedTotal": "¥2,370.03",
+   "adjustedTotalRawAmount": 2370.03,
+   "maxAvailableQuantity": 3,
+   "lineItemDiscount": [],
+   "productInfo": {
+    "weightKg": "2.35",
+    "weight": "5.18",
+    "brandCode": "CGN",
+    "partNumber": "CGN-01167"
+   }
+  },
+  {
+   "productId": 82696,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "运动，分离乳清蛋白，黑巧克力，2 磅（907 克）",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "CGN-01202",
+   "listPrice": "¥376.19",
+   "listPriceRawAmount": 376.19,
+   "priceRawAmount": 376.19,
+   "adjustedTotal": "¥376.19",
+   "adjustedTotalRawAmount": 376.19,
+   "maxAvailableQuantity": 4,
+   "lineItemDiscount": [],
+   "productInfo": {
+    "weightKg": "0.94",
+    "weight": "2.08",
+    "brandCode": "CGN",
+    "partNumber": "CGN-01202"
+   }
+  },
+  {
+   "productId": 24182,
+   "quantity": 2,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "浓缩乳清蛋白，12 盎司（340 克）",
+   "brandName": "Bob's Red Mill",
+   "brandCode": "BRM",
+   "partNumber": "BRM-00218",
+   "listPrice": "¥168.10",
+   "listPriceRawAmount": 168.1,
+   "priceRawAmount": 168.1,
+   "adjustedTotal": "¥336.20",
+   "adjustedTotalRawAmount": 336.2,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [],
+   "productInfo": {
+    "weightKg": "0.38",
+    "weight": "0.85",
+    "brandCode": "BRM",
+    "partNumber": "BRM-00218"
+   }
+  },
+  {
+   "productId": 71031,
+   "quantity": 2,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "运动系列，分离乳清蛋白，原味，1 磅（454 克）",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "CGN-01064",
+   "listPrice": "¥210.67",
+   "listPriceRawAmount": 210.67,
+   "priceRawAmount": 210.67,
+   "adjustedTotal": "¥421.34",
+   "adjustedTotalRawAmount": 421.34,
+   "maxAvailableQuantity": 4,
+   "lineItemDiscount": [],
+   "productInfo": {
+    "weightKg": "0.59",
+    "weight": "1.31",
+    "brandCode": "CGN",
+    "partNumber": "CGN-01064"
+   }
+  }
+ ]
+}

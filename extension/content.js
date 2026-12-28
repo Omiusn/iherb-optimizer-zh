@@ -984,11 +984,27 @@
     const r = code
       ? await requestMain('applyCoupon', codeType != null ? { code, codeType } : { code })
       : await requestMain('removeCoupon', {});
-    if (r && r.ok) {
-      await clearPendingMarker(marker.owner);
-      state.lastScrapeSig = '';
-      state.optimizer.testedSig = '';
-      return true;
+    const rOkStrict = !!(r && r.ok && (code
+      ? !!(r.applied && r.applied.validApplied === true && String(r.applied.code || code).trim().toUpperCase() === code)
+      : true));
+    if (rOkStrict) {
+      let cartConfirmed = true;
+      const cc = r.cart && typeof r.cart === 'object' ? r.cart : null;
+      if (cc) {
+        if (code) {
+          const cod = cc.promoDiscount || null;
+          cartConfirmed = !!(cod && cod.validApplied === true && String(cod.couponCode || cc.promoCode || '').trim().toUpperCase() === code)
+            || Number(cc.appliedCouponCodeType) === 2;
+        } else {
+          cartConfirmed = !(cc.promoDiscount && cc.promoDiscount.validApplied === true && Number(cc.promoDiscount.couponCodeType) !== 2);
+        }
+      }
+      if (cartConfirmed) {
+        await clearPendingMarker(marker.owner);
+        state.lastScrapeSig = '';
+        state.optimizer.testedSig = '';
+        return true;
+      }
     }
     return false;
   }
@@ -1150,11 +1166,35 @@
       }
 
       const result = await requestMain('apply', spec, LONG_OP_TIMEOUT_MS);
-      if (!result || !result.cart || !Array.isArray(result.cart.lineItems)) {
+      if (result && result.rolledBack) {
+        const rsn = Array.isArray(result.rollbackReasons) && result.rollbackReasons.length
+          ? result.rollbackReasons.slice(0, 2).join('；')
+          : (Array.isArray(result.errors) && result.errors.length ? result.errors[0] : '券未生效或实付超出预期');
+        try { await refreshCart(true); } catch {}
+        opt.dirty = true;
+        if (result.rolledBackOk) {
+          throw new Error(`该拆分实测未达预期（${rsn}），已自动把商品数量和原优惠码全部还原，原优惠没有丢。请点「强制重测」更新方案后再操作。`);
+        }
+        const rbErr = Array.isArray(result.rollbackErrors) && result.rollbackErrors.length
+          ? result.rollbackErrors.join('；') : '部分项目未能自动核验还原';
+        const movedIds = Array.from(new Set((result.movedOut || []).concat(result.parkedSurplus || []))).map(String);
+        if (movedIds.length) {
+          const curLines = (result.cart && result.cart.lineItems) || [];
+          const pItems = movedIds.map((pidStr) => {
+            const orig = originalItems.find((it) => String(it.pid) === String(pidStr));
+            let aq = 0;
+            for (const l of curLines) if (String(l.productId) === String(pidStr)) aq += Number(l.quantity) || 0;
+            return { productId: pidStr, name: orig ? orig.name : '', originalQty: orig ? orig.qty : 0, splitQty: aq };
+          });
+          await saveParked({ ts: Date.now(), currencyCode: state.currencyCode, cartIdx: orderIdx, items: pItems });
+        }
+        throw new Error(`该拆分未达预期（${rsn}）且部分回滚未完成：${rbErr}。请点「移回购物车」处理或手动核对购物车。`);
+      }
+      if (!result || result.ok !== true || !result.cart || !Array.isArray(result.cart.lineItems)) {
         const errs = result && Array.isArray(result.errors) && result.errors.length > 0
           ? result.errors.join('；')
-          : '无法读取应用后的购物车状态';
-        throw new Error(`${errs}。购物车可能已部分更新，请刷新页面核对购物车。`);
+          : '应用结果未通过接口核验';
+        throw new Error(`${errs}。未把当前状态标记为已应用，请刷新页面核对购物车后再试。`);
       }
 
       // 以接口返回的最终购物车与“确认已进入稍后购买”的商品为准生成待恢复记录，避免按计划误判
@@ -1666,8 +1706,13 @@
     if (/(?:Кита|China|中国)/i.test(t)) return false;
     // 宽泛的“多国/大多数国家/精选国家”等，不视为仅限它国
     if (/(?:\d{2,3}\s*стран|всех\s+стран|все\s+страны|всему\s+миру|избранн[а-яё]*\s+стран|большинств[а-яё]*\s+стран|many\s+countries|most\s+countries|selected\s+countries|worldwide|global)/iu.test(t)) return false;
-    // 明确的仅限地区表述（注意不能用裸 «для»，否则 «для новых клиентов» 会被误判）
-    return /(?:только\s+(?:для|в|на|по)|действует\s+только|работает\s+только|не\s+работает|valid\s+only|only\s+(?:for|in|available|valid)|exclusive\s+to|restricted\s+to|仅限|仅适用|不适用于|不支持)/iu.test(t);
+    // 明确的「仅限其它国家/地区」表述：必须同时命中非中国国家/地区名词，避免把「仅限新客/仅限 App/only valid on orders over」误判跳测
+    const nonCnEn = 'us|usa|u\\.s\\.|united\\s+states|uk|u\\.k\\.|united\\s+kingdom|britain|canada|australia|new\\s+zealand|singapore|malaysia|thailand|japan|korea|europe|european\\s+union|eu|germany|france|italy|spain|russia|poland';
+    const reEn = new RegExp(`(?:\\b(?:${nonCnEn})\\s+only\\b|(?:only\\s+(?:in|for)|only\\s+available\\s+(?:in|for)|available\\s+only\\s+(?:in|for)|valid\\s+only\\s+(?:in|for)|exclusive\\s+to|restricted\\s+to)\\s+(?:the\\s+)?(?:${nonCnEn})\\b)`, 'i');
+    if (reEn.test(t)) return true;
+    if (/(?:仅限|仅限于|只限|只适用于|仅适用于|仅开放给)\s*(?:美国|美区|美国本土|英国|欧洲|欧盟|澳洲|澳大利亚|加拿大|日本|韩国|新加坡|马来西亚|俄罗斯|德国|法国|意大利|西班牙)|(?:美国|美区|英国|欧洲|欧盟|澳洲|加拿大)(?:地区|区域)?(?:专属|专享|限定)/.test(t)) return true;
+    if (/(?:только\s+(?:для|в)\s+(?:россии|рф|сша|штатов|америке|европы|евросоюза|беларуси|казахстана|украине)|действует\s+только\s+(?:для|в)\s+(?:россии|рф|сша|штатов|европы)|работает\s+только\s+(?:в|для)\s+(?:россии|рф|сша|штатов|европы))/iu.test(t)) return true;
+    return false;
   }
 
   function collectCandidateCodes(extraCarts) {
@@ -1717,7 +1762,7 @@
   const PROBE_CACHE_KEY = 'cart_maker.probeCache.v3';
   const LEGACY_PROBE_CACHE_KEY = 'cart_maker.probeCache.v2';
   const LEGACY_CACHE_CLEAN_FLAG = 'cart_maker.probeCache.v2.cleanedForV3';
-  const CACHE_SCHEMA_VERSION = 3;
+  const CACHE_SCHEMA_VERSION = 4; // v2.8.3 模型口径升级：旧 schema 3 探针缺真实增量/重量/上限字段，不复用回放
   const DEFAULT_CACHE_TTL_MIN = 45;
   const CACHE_TTL_CHOICES = [15, 30, 45, 60, 120];
   const CACHE_MAX_ENTRIES = 20;
@@ -1821,6 +1866,10 @@
       shippingTotalDecimal: cart.shippingTotalDecimal != null && Number.isFinite(Number(cart.shippingTotalDecimal)) ? Number(cart.shippingTotalDecimal) : null,
       shippingFee: cart.shippingFee != null && Number.isFinite(Number(cart.shippingFee)) ? Number(cart.shippingFee) : null,
       shippingFree: cart.shippingFree === true,
+      shippingUnavailable: cart.shippingUnavailable === true,
+      shippingLimitReasons: cmTruncate(cart.shippingLimitReasons || '', 300),
+      shippingAdditionalText: cmTruncate(cart.shippingAdditionalText || '', 300),
+      weightKg: cart.weightKg != null && Number.isFinite(Number(cart.weightKg)) ? Number(cart.weightKg) : null,
       freeShippingThreshold: cart.freeShippingThreshold != null && Number.isFinite(Number(cart.freeShippingThreshold)) ? Number(cart.freeShippingThreshold) : null,
       taxFreeThreshold: cart.taxFreeThreshold != null && Number.isFinite(Number(cart.taxFreeThreshold)) ? Number(cart.taxFreeThreshold) : null,
       duty: cart.duty ? { content: String(cart.duty.content || ''), rawAmount: Number(cart.duty.rawAmount) || 0, discountAmount: Number(cart.duty.discountAmount) || 0 } : null,
@@ -1836,6 +1885,7 @@
         listPrice: Number(li.listPrice) || 0,
         priceRawAmount: li.priceRawAmount != null ? Number(li.priceRawAmount) || 0 : undefined,
         adjustedTotal: Number(li.adjustedTotal) || 0,
+        unitWeightKg: li.unitWeightKg != null && Number.isFinite(Number(li.unitWeightKg)) ? Number(li.unitWeightKg) : null,
         selected: li.selected !== false,
         available: li.available !== false,
         qual: li.qual === true,
@@ -1864,6 +1914,7 @@
             validApplied: !!probe.applied.validApplied,
             rawAmount: Number(probe.applied.rawAmount) || 0,
             invalidMessage: cmTruncate(probe.applied.invalidMessage || '', 160),
+            message: cmTruncate(probe.applied.message || '', 160),
           }
         : null,
       cart: cart
@@ -1873,6 +1924,10 @@
             shippingTotalDecimal: cart.shippingTotalDecimal != null && Number.isFinite(Number(cart.shippingTotalDecimal)) ? Number(cart.shippingTotalDecimal) : null,
             shippingFee: cart.shippingFee != null && Number.isFinite(Number(cart.shippingFee)) ? Number(cart.shippingFee) : null,
             shippingFree: cart.shippingFree === true,
+            shippingUnavailable: cart.shippingUnavailable === true,
+            shippingLimitReasons: cmTruncate(cart.shippingLimitReasons || '', 300),
+            shippingAdditionalText: cmTruncate(cart.shippingAdditionalText || '', 300),
+            weightKg: cart.weightKg != null && Number.isFinite(Number(cart.weightKg)) ? Number(cart.weightKg) : null,
             freeShippingThreshold: cart.freeShippingThreshold != null && Number.isFinite(Number(cart.freeShippingThreshold)) ? Number(cart.freeShippingThreshold) : null,
             taxFreeThreshold: cart.taxFreeThreshold != null && Number.isFinite(Number(cart.taxFreeThreshold)) ? Number(cart.taxFreeThreshold) : null,
             duty: cart.duty ? { content: String(cart.duty.content || ''), rawAmount: Number(cart.duty.rawAmount) || 0, discountAmount: Number(cart.duty.discountAmount) || 0 } : null,
@@ -1890,6 +1945,8 @@
                   discountMessage: cmTruncate(od.discountMessage || '', 160),
                   discountText: cmTruncate(od.discountText || '', 120),
                   tooltipTexts: cmTruncate(od.tooltipTexts || '', 300),
+                  eligibleSubtotal: od.eligibleSubtotal != null && Number.isFinite(Number(od.eligibleSubtotal)) ? Number(od.eligibleSubtotal) : null,
+                  reasonKeys: cmTruncate(od.reasonKeys || '', 120),
                 }
               : null,
             cartDiscount: cdList.map((cd) => ({
@@ -1920,6 +1977,7 @@
                   partNumber: cmTruncate(li.partNumber || '', 40),
                   listPrice: Number(li.listPrice) || 0,
                   adjustedTotal: Number(li.adjustedTotal) || 0,
+                  unitWeightKg: li.unitWeightKg != null && Number.isFinite(Number(li.unitWeightKg)) ? Number(li.unitWeightKg) : null,
                   brandCode: String(li.brandCode || ''),
                   selected: li.selected !== false,
                   available: li.available !== false,
@@ -2283,7 +2341,9 @@
           const r = originalCode
             ? await requestMain('applyCoupon', originalCodeType != null ? { code: originalCode, codeType: originalCodeType } : { code: originalCode })
             : await requestMain('removeCoupon', {});
-          if (r && r.ok) {
+          const okRestore = r && r.ok && (!originalCode || (r.applied && r.applied.validApplied === true
+            && String(r.applied.code || '').trim().toUpperCase() === originalCode));
+          if (okRestore) {
             restoredOriginalCode = true;
             await clearPendingMarker(PAGE_OWNER);
             return true;
@@ -2313,10 +2373,17 @@
 
         const initResp = await requestMain('getCartState', {});
         const initialCart = initResp && initResp.cart ? initResp.cart : null;
-        originalCode = initialCart && initialCart.promoCode ? String(initialCart.promoCode).trim().toUpperCase() : null;
-        originalCodeType = initialCart && initialCart.promoCodeType != null
-          ? Number(initialCart.promoCodeType)
-          : (initialCart && initialCart.promoDiscount && initialCart.promoDiscount.couponCodeType != null ? Number(initialCart.promoDiscount.couponCodeType) : null);
+        const iOd = initialCart && initialCart.promoDiscount ? initialCart.promoDiscount : null;
+        const iActType = initialCart && initialCart.appliedCouponCodeType != null
+          ? Number(initialCart.appliedCouponCodeType)
+          : (initialCart && initialCart.promoCodeType != null ? Number(initialCart.promoCodeType) : null);
+        const hasRealOrigCode = !!(initialCart && initialCart.promoCode && iActType !== 3
+          && ((iOd && iOd.validApplied) || iActType === 1 || iActType === 2));
+        originalCode = hasRealOrigCode ? String(initialCart.promoCode).trim().toUpperCase() : null;
+        originalCodeType = originalCode
+          ? (initialCart.promoCodeType != null ? Number(initialCart.promoCodeType)
+            : (iOd && iOd.couponCodeType != null ? Number(iOd.couponCodeType) : (iActType === 2 ? 2 : 1)))
+          : null;
         const allCandidates = collectCandidateCodes([initialCart]);
         for (const cc of state.customCodes || []) {
           if (!allCandidates.some((c) => c.code === cc)) allCandidates.push({ code: cc, title: '', desc: '', label: cc });
@@ -2933,6 +3000,35 @@
     return null;
   }
 
+  // 从接口购物车透传的配送说明与超限原因解析单包承运重量/金额上限（优先接口超限原文，回退配送方式说明）
+  function parseShippingLimits(baseCart) {
+    const reasons = String((baseCart && baseCart.shippingLimitReasons) || '');
+    const extra = String((baseCart && baseCart.shippingAdditionalText) || '');
+    const all = (reasons + ' ' + extra).trim();
+    let maxKg = 0;
+    const mKgExact = reasons.match(/([\d.]+)\s*(?:公斤|千克|kg)(?![a-z])[^。；|]{0,8}上限/i) || reasons.match(/超过[^。；|]*?([\d.]+)\s*(?:公斤|千克|kg)(?![a-z])/i);
+    if (mKgExact) maxKg = parseFloat(mKgExact[1]);
+    if (!(maxKg > 0)) {
+      const mKg = all.match(/([\d.]+)\s*(?:公斤|千克)/) || all.match(/([\d.]+)\s*kg(?![a-z])/i);
+      if (mKg) maxKg = parseFloat(mKg[1]);
+    }
+    if (!(maxKg > 0)) {
+      const mLb = all.match(/([\d.]+)\s*(?:磅|lb)(?![a-z])/i);
+      if (mLb) maxKg = Math.round((parseFloat(mLb[1]) / 2.20462262) * 100) / 100;
+    }
+    let maxAmt = 0;
+    const mAmtExact = reasons.match(/金额限制\s*[¥￥]?\s*([\d,.]+)/) || reasons.match(/(?:金额|总额)限制[^¥￥\d]{0,8}[¥￥]\s*([\d,.]+)/);
+    if (mAmtExact) maxAmt = parseFloat(mAmtExact[1].replace(/,/g, ''));
+    if (!(maxAmt > 0)) {
+      const mAmt = extra.match(/不超过\s*[¥￥]\s*([\d,.]+)/);
+      if (mAmt) maxAmt = parseFloat(mAmt[1].replace(/,/g, ''));
+    }
+    return {
+      shipMaxWeightKg: maxKg > 0 && Number.isFinite(maxKg) ? maxKg : 0,
+      shipMaxAmount: maxAmt > 0 && Number.isFinite(maxAmt) ? maxAmt : 0,
+    };
+  }
+
   function buildModelFromProbes(baseCart, probes, settings) {
     const isCN = baseCart.country === 'CN' || String(baseCart.currencyCode || '').toUpperCase() === 'CNY';
     const domById = new Map();
@@ -2968,6 +3064,7 @@
         // 活动免邮参与标记只来自显式 qual=true，绝不按 CGN/DRB 品牌名推断
         qual: li.qual === true,
         qualUnitPrice: li.qualUnitPrice != null && Number.isFinite(Number(li.qualUnitPrice)) ? Number(li.qualUnitPrice) : null,
+        unitWeightKg: li.unitWeightKg != null && Number.isFinite(Number(li.unitWeightKg)) && Number(li.unitWeightKg) > 0 ? Number(li.unitWeightKg) : 0,
       });
     }
     // 品牌活动免邮默认 0（关闭）：仅显式设置时开启，不再对 CN 默认 140
@@ -2987,7 +3084,7 @@
     // 非免邮运费：手动设置优先；否则用当前车/探针实测非免邮运费（shippingTotalDecimal/shippingFee）保守校准
     const shipObs = [];
     const collectShipObs = (c) => {
-      if (!c || typeof c !== 'object') return;
+      if (!c || typeof c !== 'object' || c.shippingUnavailable === true) return;
       const sd = Number(c.shippingTotalDecimal != null ? c.shippingTotalDecimal : c.shippingFee);
       const isFree = c.shippingFree === true || c.shippingMethodFree === true;
       if (!isFree && Number.isFinite(sd) && sd > 0) shipObs.push(sd);
@@ -3001,8 +3098,11 @@
     const apiTaxFreeMin = Number(baseCart.taxFreeThreshold);
     const useApiTaxFree = Number.isFinite(apiTaxFreeMin) && apiTaxFreeMin > 0 && settings.taxFreeManual !== true;
     const baselineDutyRaw = Number(baseCart.duty && baseCart.duty.rawAmount) || 0;
+    const shipLimits = parseShippingLimits(baseCart);
     const model = {
       items,
+      shipMaxWeightKg: shipLimits.shipMaxWeightKg,
+      shipMaxAmount: shipLimits.shipMaxAmount,
       isCN,
       currencyCode: baseCart.currencyCode || state.currencyCode,
       taxRate: CN_VAT_RATE,
@@ -3025,6 +3125,10 @@
     const fxRates = state.optimizer.fxRates || {};
     const codeMeta = (code) => (state.optimizer.catalogMetas && state.optimizer.catalogMetas[code]) || {};
     const baseListSubtotal = Number(baseCart.subTotal) || 0;
+    const baseAdjByPid = new Map();
+    for (const li of baseCart.lineItems || []) {
+      if (li && li.productId != null) baseAdjByPid.set(String(li.productId), Number(li.adjustedTotal) || 0);
+    }
 
     for (const probe of probes) {
       const code = probe.code;
@@ -3052,20 +3156,29 @@
       const probeListSubtotal = cartSub != null && Number.isFinite(Number(cartSub)) ? Number(cartSub) : baseListSubtotal;
       const messages = [
         cart && cart.invalidPromoCodeMessage,
+        od && od.discountMessage,
         od && od.message,
-        od && od.invalidMessage,
+        od && od.tooltipTexts,
+        probe.applied && probe.applied.message,
+        probe.applied && probe.applied.invalidMessage,
         cd0 && cd0.eligibleMessage,
         cd0 && cd0.discountMessage,
         autoPromoForCode && autoPromoForCode.message,
+        progressForCode && progressForCode.message,
         progressForCode && progressForCode.tooltip,
-      ].filter(Boolean).join(' ');
+      ].filter(Boolean).join(' ｜ ');
 
       // 1) 分档：说明文字（如 “25% на заказы от $60 | 15% ... от $40”）
       let tiers = parseTiersFromText(metaText, fxRates);
       let unknownTierThreshold = !!tiers.unknownThreshold;
 
       // 2) API 提示里的本地货币门槛（最准确）
-      const shortfallMsg = (cart && cart.invalidPromoCodeMessage) || (od && od.invalidMessage) || (od && od.message) || '';
+      const isOdApplied = od && od.validApplied === true;
+      const shortfallMsg = (cart && cart.invalidPromoCodeMessage)
+        || (!isOdApplied && od && (od.discountMessage || od.message))
+        || (probe.applied && probe.applied.invalidMessage)
+        || (probe.applied && probe.applied.validApplied !== true ? probe.applied.message : '')
+        || '';
       let apiThresholdAdded = false;
       const tShort = parseShortfallThreshold(shortfallMsg, probeListSubtotal);
       if (tShort) {
@@ -3115,7 +3228,7 @@
       const textMinTierRaw = tiers.length ? Math.min(...tiers.map((t) => Number(t.min)).filter(Number.isFinite)) : null;
     tiers = normalizeTiers(tiers);
 
-      const validApplied = !!(probe.ok && probe.applied && probe.applied.validApplied && Number(probe.applied.rawAmount) > 0 && cart && !codeMismatch);
+      const validApplied = !!(probe.ok && probe.applied && probe.applied.validApplied && cart && !codeMismatch);
       if (validApplied) {
         const cartLines = new Map();
         for (const li of cart.lineItems || []) {
@@ -3123,22 +3236,32 @@
         }
         const anchorUnit = new Array(items.length).fill(0);
         const eligible = new Array(items.length).fill(false);
+        let lineGainSum = 0;
         let appliedPct = null;
         let hasNonPctType50 = false;
         for (let idx = 0; idx < items.length; idx++) {
           const it = items[idx];
           const li = cartLines.get(it.pid);
           let unit = it.baseUnit;
-          if (li && Number(li.quantity) > 0) {
-            const u = (Number(li.adjustedTotal) || 0) / Number(li.quantity);
-            if (Number.isFinite(u) && u > 0) unit = Math.min(it.baseUnit, u);
+          if (li && Number(li.quantity) > 0 && Number.isFinite(Number(li.adjustedTotal))) {
+            const afterAdj = Number(li.adjustedTotal);
+            const baseAdjRaw = baseAdjByPid.get(it.pid);
+            const baseLineAmt = baseAdjRaw != null && Number.isFinite(baseAdjRaw) && baseAdjRaw > 0
+              ? baseAdjRaw : lineBaseTotal(it, it.qty);
+            const scaleQ = it.qty > 0 ? Number(li.quantity) / it.qty : 1;
+            const scaledBase = moneyRound(baseLineAmt * scaleQ);
+            const deltaLine = moneyRound(Math.max(0, scaledBase - afterAdj));
+            // 关键修复：只把「相对无码基线真实降价」的行标为券适用；纯特价换贴成 type 50 但行价未降的行 eligible=false
+            if (deltaLine > 0.01) {
+              eligible[idx] = true;
+              lineGainSum = moneyRound(lineGainSum + deltaLine);
+              unit = Math.min(it.baseUnit, afterAdj / Number(li.quantity));
+            }
             for (const d of li.discounts || []) {
               if (Number(d.type) !== 50) continue;
-              if (Number(d.amount) > 0) eligible[idx] = true;
-              // 百分比折扣必须明确 valueType === 0；固定金额/其它类型不能当百分比外推
               if (d.valueType != null && Number(d.valueType) !== 0) {
-                hasNonPctType50 = true;
-              } else if (Number(d.valueType) === 0 && Number(d.value) > 0) {
+                if (deltaLine > 0.01) hasNonPctType50 = true;
+              } else if (Number(d.valueType) === 0 && Number(d.value) > 0 && deltaLine > 0.01) {
                 appliedPct = Number(d.value);
               }
             }
@@ -3150,6 +3273,27 @@
           appliedPct = Number(cd0.discountValue);
         }
         const appliedPctNumber = appliedPct != null && appliedPct > 0 && appliedPct <= 95 ? Number(appliedPct) : null;
+        // 真实收益核验：商品增量减免 或 实际运费减少 > 0，才承认该券在当前车产生了真实优惠（不信虚高的 od.rawAmount）
+        const shipBaseAmt = baseCart.shippingTotalDecimal != null ? Number(baseCart.shippingTotalDecimal) : null;
+        const shipProbeAmt = cart.shippingTotalDecimal != null ? Number(cart.shippingTotalDecimal) : null;
+        const shipDelta = (!baseCart.shippingUnavailable && !cart.shippingUnavailable && Number.isFinite(shipBaseAmt) && Number.isFinite(shipProbeAmt))
+          ? moneyRound(Math.max(0, shipBaseAmt - shipProbeAmt)) : 0;
+        const codeFreeShip = cart.shippingFree === true && cart.shippingMethodFree !== false && cart.shippingUnavailable !== true
+          && (shipProbeAmt == null || shipProbeAmt === 0) && baseCart.shippingFree !== true;
+        const hasRealBenefit = lineGainSum > 0.01 || shipDelta > 0.01 || codeFreeShip;
+        if (!hasRealBenefit) {
+          model.invalid.push({
+            code,
+            reason: '接口虽显示已生效，但商品与运费相对无券基线均未减少（只是原有特价被计入券面金额），无实际新增优惠',
+            threshold: tiers.length ? tiers[0].min : 0,
+            pct: appliedPctNumber,
+            tiers: [],
+            meta,
+          });
+          continue;
+        }
+        // 纯运费减免型券（商品无一降价、但触发整单免邮）：仅对含 eligible 或达到保守门槛的订单给免邮，不伪造商品折扣
+        const pureShipOnly = !eligible.some(Boolean) && codeFreeShip;
         const capWording = /(?:до|up\s*to|最高|最多|至多|max(?:imum)?)\s*\d+(?:[.,]\d+)?\s*%|封顶|cap(?:ped)?\s*at/i.test(metaText);
 
         // 用整单实测校验百分比模型：优先按原价打折（iHerb 常态），若特价商品也可叠加则尝试按券前价打折，
@@ -3194,35 +3338,46 @@
             const finiteMins = tiers.map((t) => Number(t.min)).filter(Number.isFinite);
             if (finiteMins.length) return Math.min(...finiteMins);
           }
-          // 绝不回退到整单 probeListSubtotal（会把「整单门槛」错当「每个拆单门槛」）
           const metaTh = parseThresholdText(metaText);
           if (metaTh != null && metaTh > 0) return moneyRound(metaTh);
-          return Number.isFinite(textMinTierRaw) ? moneyRound(textMinTierRaw) : 0;
+          if (Number.isFinite(textMinTierRaw) && textMinTierRaw > 0) return moneyRound(textMinTierRaw);
+          // 门槛完全未知时回退到「实测证明可用的券前小计」而非 0：整单照常可用，小拆单绝不外推立减
+          return probeListSubtotal > 0 ? moneyRound(probeListSubtotal) : 0;
         })();
 
-        if (usePctModel) {
+        if (pureShipOnly) {
+          // 纯免邮券：固定减免 0、按基线价计价，并附带实测验证过的 codeFreeShip=true 与保守门槛
+          const shipMinT = minTierForNonRate > 0 ? minTierForNonRate : (probeListSubtotal > 0 ? moneyRound(probeListSubtotal) : 0);
+          tiers = [{ min: shipMinT, pct: null }];
+          fixedOffVal = 0;
+          capAmountVal = 0;
+          capModeOk = false;
+          discountBase = 'base';
+          for (let idx = 0; idx < items.length; idx++) anchorUnit[idx] = items[idx].baseUnit;
+        } else if (usePctModel) {
           if (unknownTierThreshold) {
             // 说明里的门槛币种无法换算：保守地只保留以实测购物车原价为门槛的当前档位
             tiers = [{ min: probeListSubtotal > 0 ? moneyRound(probeListSubtotal) : 0, pct: appliedPctNumber }];
           } else {
-            tiers = tiers.map((t) => ({ ...t }));
-            let probeHit = null;
+            const S = probeListSubtotal > 0 ? moneyRound(probeListSubtotal) : 0;
+            const noMinWording = /无门槛|无最低消费|no\s*minimum/i.test(metaText);
+            const samePctMins = tiers
+              .filter((t) => t.pct != null && Math.abs(Number(t.pct) - appliedPctNumber) <= 0.01 && Number.isFinite(Number(t.min)) && Number(t.min) > 0 && Number(t.min) <= S + 0.01)
+              .map((t) => Number(t.min));
+            const curMin = noMinWording ? 0 : (samePctMins.length ? moneyRound(Math.min(...samePctMins)) : S);
+            const cleanTiers = [{ min: curMin, pct: appliedPctNumber }];
             for (const t of tiers) {
-              if (t.pct == null) continue;
-              if (probeListSubtotal + 1e-9 >= t.min && (!probeHit || t.min >= probeHit.min)) probeHit = t;
+              if (t.pct == null || !Number.isFinite(Number(t.min))) continue;
+              const mn = Number(t.min), pcv = Number(t.pct);
+              // 保留明确配对且有正门槛的更低档（如满 268 享 15%），或实测车之上的更高档（如满 402.67 享 25%）
+              if (mn < curMin - 0.01 && mn > 0 && pcv < appliedPctNumber - 0.01) cleanTiers.push({ min: mn, pct: pcv });
+              else if (mn > S + 0.01 && pcv > appliedPctNumber + 0.01) cleanTiers.push({ min: mn, pct: pcv });
             }
-            if (!probeHit || Math.abs(probeHit.pct - appliedPctNumber) > 0.01) {
-              if (probeHit && probeHit.pct > appliedPctNumber) {
-                probeHit.pct = appliedPctNumber;
-              } else {
-                addTier(tiers, probeListSubtotal > 0 ? probeListSubtotal : 0, appliedPctNumber);
-              }
-              tiers = normalizeTiers(tiers);
-            }
+            tiers = normalizeTiers(cleanTiers);
           }
         } else if (capWording && appliedPctNumber && appliedPctNumber > 0 && !hasNonPctType50) {
           // 封顶百分比码：用保守 capAmount（实测本车减免额作为每单封顶额，模型折扣永不高于真实值）+ 实测百分比走 rateModel
-          const measDisc = Number(probe.applied && probe.applied.rawAmount) || type50Sum || 0;
+          const measDisc = lineGainSum > 0 ? lineGainSum : (type50Sum || 0);
           const capVal = moneyRound(measDisc);
           const capMin = Number.isFinite(textMinTierRaw) ? moneyRound(textMinTierRaw) : 0;
           const capTiers = [{ min: capMin, pct: appliedPctNumber }];
@@ -3266,7 +3421,8 @@
           tiers = [{ min: minTierForNonRate, pct: null }];
           const cv = Number(cd0 && cd0.discountValue);
           let fv = cv > 0 && Number(cd0.discountValueType) !== 0 ? cv : 0;
-          if (!(fv > 0)) fv = type50Sum > 0 ? type50Sum : (Number(probe.applied && probe.applied.rawAmount) || 0);
+          if (!(fv > 0)) fv = lineGainSum > 0 ? lineGainSum : (type50Sum > 0 ? type50Sum : 0);
+          if (lineGainSum > 0 && fv > lineGainSum) fv = lineGainSum;
           fixedOffVal = fv > 0 ? moneyRound(fv) : 0;
         }
 
@@ -3274,23 +3430,24 @@
         const totalWith = items.reduce((t, it, idx) => t + moneyRound(anchorUnit[idx] * it.qty), 0);
         model.profiles.push({
           code,
-          rateModel: (usePctModel || capModeOk),
+          rateModel: !pureShipOnly && (usePctModel || capModeOk),
           discountBase,
           tiers,
           appliedPct: appliedPctNumber,
           eligible,
           unitPrice: anchorUnit,
-          threshold: tiers.length ? Math.min(...tiers.map((t) => t.min)) : 0,
-          fixedOff: (usePctModel || capModeOk) ? 0 : fixedOffVal,
+          threshold: tiers.length ? Math.min(...tiers.map((t) => Number(t.min) || 0)) : 0,
+          fixedOff: (pureShipOnly || usePctModel || capModeOk) ? 0 : fixedOffVal,
           capAmount: capModeOk ? capAmountVal : 0,
+          codeFreeShip: !!codeFreeShip,
           pct: appliedPctNumber,
           firstOrderOnly: parseFirstOrderOnly(metaText),
           maxUses: parseMaxUsesFromText(metaText),
-          totalDiscount: Number(probe.applied.rawAmount) || 0,
+          totalDiscount: moneyRound(lineGainSum),
           totalBase: moneyRound(totalBase),
           totalWith: moneyRound(totalWith),
           netDiscount: moneyRound(totalBase - totalWith),
-          summary: od && od.message ? String(od.message).replace(/<[^>]+>/g, '') : '',
+          summary: (od && (od.discountMessage || od.message)) ? String(od.discountMessage || od.message).replace(/<[^>]+>/g, '') : '',
           meta,
         });
       } else {
@@ -3374,9 +3531,10 @@
       return moneyRound(lineBase - disc);
     }
     const basePrice = it.listUnit > 0 ? it.listUnit : it.baseUnit;
-    const lineBase = moneyRound(basePrice * k);
-    const disc = moneyRound(lineBase * pct / 100);
-    return moneyRound(lineBase - disc);
+    const lineList = moneyRound(basePrice * k);
+    const disc = moneyRound(lineList * pct / 100);
+    // iHerb 逐行取更优价：券后行价绝不高于无券基线行价（券折扣弱于现有特价时不抬价）
+    return moneyRound(Math.min(lineBaseTotal(it, k), moneyRound(lineList - disc)));
   }
 
   function computeOrderFinal(gross, baseSubtotal, listSubtotal, model, maxItemQty, promo) {
@@ -3453,6 +3611,8 @@ function createSolver(model, opts = {}) {
   const freeShipMinor = Math.round(Number(model.freeShippingMin != null ? model.freeShippingMin : 0) * scale);
   const shipMinor = Math.round(Number(model.shippingFee != null ? model.shippingFee : 20) * scale);
   const brandPromoMinor = Math.round(Number(model.brandPromoMin || 0) * scale);
+  const shipMaxWeightG = Math.max(0, Math.round(Number(model.shipMaxWeightKg || 0) * 1000));
+  const shipMaxAmountMinor = Math.max(0, Math.round(Number(model.shipMaxAmount || 0) * scale));
 
   function lineBaseInt(it, k) {
     if (!k) return 0;
@@ -3485,6 +3645,7 @@ function createSolver(model, opts = {}) {
   const m = active.length;
 
   const lineBaseArr = new Array(m), lineListArr = new Array(m), linePriceArr = new Array(m), regBaseArr = new Array(m), qualArr = new Uint8Array(m);
+  const wUnitGArr = new Float64Array(m);
   for (let g = 0; g < m; g++) {
     const it = items[active[g]];
     const qi = q[active[g]];
@@ -3493,6 +3654,7 @@ function createSolver(model, opts = {}) {
     linePriceArr[g] = new Float64Array(qi + 1);
     regBaseArr[g] = new Float64Array(qi + 1);
     qualArr[g] = normalizeBrandQual(it) && !it.isSpecial ? 1 : 0;
+    wUnitGArr[g] = Math.max(0, Math.round(Number(it.unitWeightKg || 0) * 1000));
     const qum = qualArr[g] && it.qualUnitPrice != null && Number.isFinite(Number(it.qualUnitPrice)) ? Math.round(Number(it.qualUnitPrice) * 1e6) : null;
     for (let k = 0; k <= qi; k++) {
       const lb = lineBaseInt(it, k);
@@ -3502,6 +3664,21 @@ function createSolver(model, opts = {}) {
       // 门槛小计只累加确认参与活动（qual）的非特价行；qualUnitPrice 显式给出时按协议同口径换算
       regBaseArr[g][k] = (qualArr[g] && !it.isSpecial) ? (qum != null ? divHalfUp(qum * k, microDiv) : lb) : 0;
     }
+  }
+
+  // 配送重量/金额上限约束：仅当「单件商品自身不超上限」（拆单有机会满足约束）时启用强约束，避免天然超规大件导致整车无解
+  let maxSingleUnitG = 0, maxSingleBaseMinor = 0;
+  for (let g = 0; g < m; g++) {
+    if (wUnitGArr[g] > maxSingleUnitG) maxSingleUnitG = wUnitGArr[g];
+    if (lineBaseArr[g][1] > maxSingleBaseMinor) maxSingleBaseMinor = lineBaseArr[g][1];
+  }
+  const enforceWeightCap = shipMaxWeightG > 0 && maxSingleUnitG <= shipMaxWeightG;
+  const enforceAmountCap = shipMaxAmountMinor > 0 && maxSingleBaseMinor <= shipMaxAmountMinor;
+  function weightGOfGc(gc) { let w = 0; for (let g = 0; g < m; g++) if (gc[g]) w += wUnitGArr[g] * gc[g]; return w; }
+  function shipLimitsOk(baseMinor, weightG) {
+    if (enforceWeightCap && weightG > shipMaxWeightG) return false;
+    if (enforceAmountCap && baseMinor > shipMaxAmountMinor) return false;
+    return true;
   }
 
   const profiles = model.profiles || [];
@@ -3536,12 +3713,13 @@ function createSolver(model, opts = {}) {
     const maxUsesRaw = Number(p.maxUses) || 0;
     const maxUses = Math.min(1000000, Math.max(0, Math.floor(maxUsesRaw)));
     const first = !!p.firstOrderOnly;
-    const key = JSON.stringify([useRate ? 1 : 0, p.discountBase === 'base' ? 1 : 0, thresholdMinor, fixedOffMinor, hasCap ? 1 : 0, capMinor, tiers, unitMicro, elig]);
+    const codeFreeShip = !!p.codeFreeShip;
+    const key = JSON.stringify([useRate ? 1 : 0, p.discountBase === 'base' ? 1 : 0, thresholdMinor, fixedOffMinor, hasCap ? 1 : 0, capMinor, tiers, unitMicro, elig, codeFreeShip ? 1 : 0]);
     let cid = classMap.get(key);
     if (cid === undefined) {
       cid = priceClasses.length;
       classMap.set(key, cid);
-      priceClasses.push({ id: cid, repProfIdx: pidx, code: p.code, useRate, baseFlag: p.discountBase === 'base', thresholdMinor, fixedOffMinor, hasCap, capMinor, tiers, unitMicro, elig, key });
+      priceClasses.push({ id: cid, repProfIdx: pidx, code: p.code, useRate, baseFlag: p.discountBase === 'base', thresholdMinor, fixedOffMinor, hasCap, capMinor, tiers, unitMicro, elig, codeFreeShip, key });
     }
     profClass[pidx] = cid;
     metaList[pidx] = { first, maxUses };
@@ -3588,17 +3766,16 @@ function createSolver(model, opts = {}) {
   const classEligG = priceClasses.map((pc) => { const a = new Uint8Array(m); for (let g = 0; g < m; g++) a[g] = pc.elig[active[g]]; return a; });
   const classUnitMicroG = priceClasses.map((pc) => { const a = new Float64Array(m); for (let g = 0; g < m; g++) a[g] = pc.unitMicro[active[g]]; return a; });
 
-  function computeFinal(baseMinor, regBaseMinor, hasQual, grossMinor) {
+  function computeFinal(baseMinor, regBaseMinor, hasQual, grossMinor, codeFreeShip = false) {
     let preTaxMinor = grossMinor, exempt = false, goodsCost = grossMinor;
     if (isCN) {
       preTaxMinor = divHalfUp(grossMinor * 10000, 10000 + taxBp);
       if (preTaxMinor <= taxFreeMinor) { exempt = true; goodsCost = preTaxMinor; }
     }
     let freeShip = false, shipBasis = 'none';
-    if (baseMinor >= freeShipMinor && freeShipMinor >= 0) { if (freeShipMinor > 0 || baseMinor >= freeShipMinor) { freeShip = baseMinor >= freeShipMinor; } }
-    // Preserve exact old rule: baseSubtotal >= freeShippingMin (if freeShippingMin=0, free shipping applies)
     freeShip = baseMinor >= freeShipMinor;
     if (freeShip) shipBasis = 'standard';
+    else if (codeFreeShip) { freeShip = true; shipBasis = 'code'; }
     else if (isCN && brandPromoMinor > 0 && hasQual && regBaseMinor >= brandPromoMinor) { freeShip = true; shipBasis = 'brand'; }
     const shipping = freeShip ? 0 : shipMinor;
     return { total: goodsCost + shipping, goodsCost, shipping, exempt, taxSaving: exempt ? grossMinor - preTaxMinor : 0, freeShip, shipBasis, gross: grossMinor, preTax: preTaxMinor };
@@ -3613,7 +3790,6 @@ function createSolver(model, opts = {}) {
   }
 
   function evalClassMinor(gc, listMinor, _unused, baseMinor, regBaseMinor, hasQual, pc) {
-    let nz = pc._nzTmp;
     const nzArr = [];
     for (let g = 0; g < m; g++) if (gc[g]) nzArr.push(g);
     const nzl = nzArr.length;
@@ -3622,17 +3798,22 @@ function createSolver(model, opts = {}) {
       const e4 = tierE4For(pc, listMinor);
       if (e4 < 0) return null;
       pctUsed = e4 / 10000;
-      let rawDisc = 0;
+      let rawDisc = 0, anyElig = false;
       const eg = classEligG[pc.id];
-      const arrP = pc.baseFlag ? lineBaseArr : linePriceArr;
       for (let t = 0; t < nzl; t++) {
         const g = nzArr[t], k = gc[g];
         if (eg[g]) {
-          const val = pc.baseFlag ? lineBaseArr[g][k] : arrP[g][k];
+          anyElig = true;
+          const val = pc.baseFlag ? lineBaseArr[g][k] : linePriceArr[g][k];
           const disc = divHalfUp(val * e4, 1000000);
-          rawDisc += disc; gross += val - disc;
+          const listAfter = val - disc;
+          // 与 iHerb 实测一致：券后行价取 min(无券基线行价, 按券原价折后价)，绝不把深特价行抬价
+          const after = Math.min(lineBaseArr[g][k], listAfter);
+          rawDisc += disc;
+          gross += after;
         } else gross += lineBaseArr[g][k];
       }
+      if (!anyElig) return null; // 子单没有任何该券受益商品时不允许挂码（也不送券助免邮）
       if (pc.hasCap && rawDisc > pc.capMinor) gross += rawDisc - pc.capMinor;
     } else if (pc.fixedOffMinor > 0) {
       if (listMinor < pc.thresholdMinor) return null;
@@ -3646,9 +3827,10 @@ function createSolver(model, opts = {}) {
       const ug = classUnitMicroG[pc.id];
       for (let t = 0; t < nzl; t++) { const g = nzArr[t]; gross += divHalfUp(ug[g] * gc[g], microDiv); }
     }
-    const f = computeFinal(baseMinor, regBaseMinor, hasQual, gross);
-    const feasible = isCN || gross <= taxFreeMinor;
-    return { total: f.total, goodsCost: f.goodsCost, shipping: f.shipping, exempt: f.exempt, taxSaving: f.taxSaving, freeShip: f.freeShip, shipBasis: f.shipBasis, gross: f.gross, preTax: f.preTax, pctUsed, codeSavings: baseMinor - gross, feasible };
+    const f = computeFinal(baseMinor, regBaseMinor, hasQual, gross, pc.codeFreeShip);
+    const shipOk = shipLimitsOk(baseMinor, weightGOfGc(gc));
+    const feasible = (isCN || gross <= taxFreeMinor) && shipOk;
+    return { total: f.total, goodsCost: f.goodsCost, shipping: f.shipping, exempt: f.exempt, taxSaving: f.taxSaving, freeShip: f.freeShip, shipBasis: f.shipBasis, gross: f.gross, preTax: f.preTax, pctUsed, codeSavings: baseMinor - gross, feasible, shipLimitOk: shipOk };
   }
 
   function gcTotals(gc) {
@@ -3666,8 +3848,9 @@ function createSolver(model, opts = {}) {
   function evalStrictFromGc(gc, profIdx) {
     const { listMinor, baseMinor, regBaseMinor, hasQual } = gcTotals(gc);
     if (profIdx < 0) {
-      const f = computeFinal(baseMinor, regBaseMinor, hasQual, baseMinor);
-      return { ...f, code: null, codeSavings: 0, pctUsed: null, feasible: isCN || baseMinor <= taxFreeMinor, profileIndex: -1 };
+      const f = computeFinal(baseMinor, regBaseMinor, hasQual, baseMinor, false);
+      const shipOk = shipLimitsOk(baseMinor, weightGOfGc(gc));
+      return { ...f, code: null, codeSavings: 0, pctUsed: null, feasible: (isCN || baseMinor <= taxFreeMinor) && shipOk, shipLimitOk: shipOk, profileIndex: -1 };
     }
     const cid = profClass[profIdx];
     if (cid == null || cid < 0) return null;
@@ -3695,15 +3878,16 @@ function createSolver(model, opts = {}) {
 
   function computeSummaryFromGc(gc) {
     sumEvalCalls++;
-    let listMinor = 0, baseMinor = 0, regBaseMinor = 0, hasQual = false;
+    let listMinor = 0, baseMinor = 0, regBaseMinor = 0, hasQual = false, wG = 0;
     for (let g = 0; g < m; g++) {
       const k = gc[g];
       if (!k) continue;
       listMinor += lineListArr[g][k]; baseMinor += lineBaseArr[g][k]; regBaseMinor += regBaseArr[g][k];
       if (qualArr[g]) hasQual = true;
+      wG += wUnitGArr[g] * k;
     }
-    const f0 = computeFinal(baseMinor, regBaseMinor, hasQual, baseMinor);
-    const noneFeas = isCN || baseMinor <= taxFreeMinor;
+    const f0 = computeFinal(baseMinor, regBaseMinor, hasQual, baseMinor, false);
+    const noneFeas = (isCN || baseMinor <= taxFreeMinor) && shipLimitsOk(baseMinor, wG);
     let uCost = noneFeas ? f0.total : INF, uProf = -1, uSave = 0;
     const clsCost = new Float64Array(priceClasses.length).fill(INF);
     const clsSave = new Float64Array(priceClasses.length).fill(0);
@@ -3803,6 +3987,7 @@ function createSolver(model, opts = {}) {
       shipping: best.shipping / scale, exempt: best.exempt, taxSaving: best.taxSaving / scale, freeShip: best.freeShip,
       shipBasis: best.shipBasis, regularBaseSubtotal: regBaseMinor / scale, hasBrandQualifier: hasQual,
       gross: best.gross / scale, preTax: best.preTax / scale, feasible: !!best.feasible,
+      shipLimitOk: best.shipLimitOk !== false,
       profileIndex: best.code != null ? best.profileIndex : -1,
     };
   }
@@ -4225,6 +4410,7 @@ function createSolver(model, opts = {}) {
     starts.push(greedyStart(byListDesc, true));
     starts.push(greedyStart(byListDesc, false));
     starts.push(greedyStart(byListAsc, true));
+    const wholeGcStart = []; for (let g = 0; g < m; g++) wholeGcStart.push(q[active[g]]); starts.push([wholeGcStart]);
     const rng = makeRng(20261226);
     const extraStarts = Math.max(4, Math.round(10 * effortScale));
     for (let s = 0; s < extraStarts; s++) {
@@ -4394,11 +4580,12 @@ function createSolver(model, opts = {}) {
       for (let j = 0; j < h.ordersGc.length; j++) { const ev = evalStrictFromGc(h.ordersGc[j], h.ev.chosen[j]); if (!ev || !ev.feasible) { hOk = false; break; } strictH += ev.total; }
     }
     if (!hOk) {
-      // fallback single-order safest partition: each unit in own order with best unlimited profile
-      const oo = [], cp = [];
-      for (let i = 0; i < n; i++) for (let k = 0; k < q[i]; k++) { const c = new Array(n).fill(0); c[i] = 1; oo.push(c); const gc = active.map((ai) => c[ai]); cp.push(summaryFromGc(gc).uProf); }
-      const evSum = oo.reduce((s, c, j) => { const gc = active.map((ai) => c[ai]); return s + evalStrictFromGc(gc, cp[j]).total; }, 0);
-      return { exact: false, totalMinor: evSum, ordersFull: oo, chosenProf: cp, ms: Date.now() - t0, heurFallback: true };
+      // 兜底退化为「整单 1 单」并取最优可行优惠码，绝不退化成每件 1 件的碎单放大运费
+      const fcFull = new Array(n).fill(0);
+      for (let g = 0; g < m; g++) fcFull[active[g]] = q[active[g]];
+      const fcEv = evaluateOrderCore(fcFull, null);
+      const fcPidx = fcEv.profileIndex != null ? fcEv.profileIndex : -1;
+      return { exact: false, totalMinor: Math.round(fcEv.total * scale), ordersFull: [fcFull], chosenProf: [fcPidx], ms: Date.now() - t0, heurFallback: true };
     }
     let bestOrders = ordersFullH, bestChosen = h.ev.chosen, bestCostMinor = strictH;
     let exact = false, dpInfo = null;
@@ -4459,6 +4646,7 @@ function createSolver(model, opts = {}) {
       gross: ev.gross,
       preTax: ev.preTax,
       feasible: ev.feasible !== false,
+      shipLimitOk: ev.shipLimitOk !== false,
       profileIndex: ev.profileIndex != null ? ev.profileIndex : -1,
     };
   }
@@ -4605,8 +4793,10 @@ function createSolver(model, opts = {}) {
   function buildOrderObject(model, activeItems, counts, ev) {
     const prof = ev.code ? model.profiles.find((p) => p.code === ev.code) : null;
     const itemsInOrder = [];
+    let weightKgSum = 0;
     for (let i = 0; i < activeItems.length; i++) {
       if (!counts[i]) continue;
+      weightKgSum += (Number(activeItems[i].unitWeightKg) || 0) * counts[i];
       const it = activeItems[i];
       let lineTotal;
       if (prof && prof.rateModel && ev.pctUsed != null) {
@@ -4645,6 +4835,8 @@ function createSolver(model, opts = {}) {
       regularBaseSubtotal: ev.regularBaseSubtotal,
       hasBrandQualifier: ev.hasBrandQualifier,
       total: ev.total,
+      shipLimitOk: ev.shipLimitOk !== false,
+      weightKg: Math.round(weightKgSum * 1000) / 1000,
     };
   }
 
@@ -4695,7 +4887,7 @@ function createSolver(model, opts = {}) {
     const encF64 = (v) => { const a = new Uint8Array(8); new DataView(a.buffer).setFloat64(0, Number(v), true); return a; };
     const encBytes = (arr) => { const a = new Uint8Array(arr.length); for (let i = 0; i < arr.length; i++) a[i] = arr[i] & 255; return a; };
     push(encBytes([0x49, 0x48, 0x4f, 0x50, 0x54, 0x30, 0x30, 0x31])); // IHOPT001
-    push(encU32(3)); // 协议 v3：尾部追加每码 fixedOffMinor/capMinor + 每行 qual_unit_price(f64)
+    push(encU32(4)); // 协议 v4：兼容 v3 qual_unit_price 尾，flags bit3=codeFreeShip，尾部再追加 unitWeightKg 与承运上限
     const curCode = String(state.currencyCode || model.currencyCode || '').toUpperCase();
     const decimals = ZERO_DECIMAL_CURRENCIES.has(curCode) ? 0 : 2;
     push(encBytes([model.isCN ? 1 : 0, decimals, 0, 0]));
@@ -4718,7 +4910,7 @@ function createSolver(model, opts = {}) {
     }
     push(encU32(profiles.length));
     for (const p of profiles) {
-      const flags = (p.rateModel ? 1 : 0) | (p.discountBase === 'base' ? 2 : 0) | (p.firstOrderOnly ? 4 : 0);
+      const flags = (p.rateModel ? 1 : 0) | (p.discountBase === 'base' ? 2 : 0) | (p.firstOrderOnly ? 4 : 0) | (p.codeFreeShip ? 8 : 0);
       push(encBytes([flags, 0, 0, 0]));
       push(encU32(Math.min(1000000, Math.max(0, Math.floor(Number(p.maxUses) || 0)))));
       push(encF64(Number(p.threshold) || 0));
@@ -4747,6 +4939,12 @@ function createSolver(model, opts = {}) {
     for (const it of items) {
       push(encF64(it.qualUnitPrice != null && Number.isFinite(Number(it.qualUnitPrice)) ? Number(it.qualUnitPrice) : NaN));
     }
+    // v4 尾部：n_items 个 f64 unitWeightKg（单件公斤，NaN/0=未知），再 2 个 f64 shipMaxWeightKg / shipMaxAmount（0=不限制）
+    for (const it of items) {
+      push(encF64(it.unitWeightKg != null && Number.isFinite(Number(it.unitWeightKg)) ? Number(it.unitWeightKg) : NaN));
+    }
+    push(encF64(Number(model.shipMaxWeightKg) > 0 ? Number(model.shipMaxWeightKg) : 0));
+    push(encF64(Number(model.shipMaxAmount) > 0 ? Number(model.shipMaxAmount) : 0));
     const out = new Uint8Array(total);
     let off = 0;
     for (const c of chunks) { out.set(c, off); off += c.length; }
@@ -4930,13 +5128,23 @@ function createSolver(model, opts = {}) {
       }
 
       orders.sort((a, b) => b.listSubtotal - a.listSubtotal || b.total - a.total);
-      const totalPay = moneyRound(orders.reduce((s, o) => s + o.total, 0));
+      let finalOrders = orders;
+      let totalPay = moneyRound(orders.reduce((s, o) => s + o.total, 0));
       if (Math.abs(totalPay - decoded.total) > 0.011) return null;
       const fullCounts = items.map((it) => it.qty);
       const singleEval = evaluateOrder(fullCounts, model);
       const single = singleEval && singleEval.feasible ? { ...singleEval } : null;
+      if (single) {
+        const sp = single.code ? model.profiles.find((p) => p.code === single.code) : null;
+        const sEv = evaluateOrder(fullCounts, model, sp ? [sp] : []);
+        const singleOrderObj = sEv && sEv.feasible ? buildOrderObject(model, items, fullCounts, sEv) : null;
+        if (singleOrderObj && (!orders.length || totalPay > singleOrderObj.total + 1e-6 || (orders.length > 1 && totalPay >= singleOrderObj.total - 1e-6))) {
+          finalOrders = [singleOrderObj];
+          totalPay = singleOrderObj.total;
+        }
+      }
       return {
-        orders,
+        orders: finalOrders,
         total: totalPay,
         single,
         leftover: [],
@@ -5017,26 +5225,32 @@ function createSolver(model, opts = {}) {
     })();
     if (!ok) {
       orders.length = 0;
-      for (let i = 0; i < activeItems.length; i++) {
-        for (let k = 0; k < activeItems[i].qty; k++) {
-          const c = new Array(activeItems.length).fill(0);
-          c[i] = 1;
-          const ev = evaluateOrder(c, subModel);
-          orders.push(buildOrderObject(subModel, activeItems, c, ev));
-        }
-      }
+      const fc = activeItems.map((it) => it.qty);
+      const evFc = evaluateOrder(fc, subModel);
+      orders.push(buildOrderObject(subModel, activeItems, fc, evFc));
     }
     orders.sort((a, b) => b.listSubtotal - a.listSubtotal || b.total - a.total);
-    const totalPay = moneyRound(orders.reduce((s, o) => s + o.total, 0));
-    const singleEval = evaluateOrder(activeItems.map((it) => it.qty), subModel);
+    let finalOrders = orders;
+    let totalPay = moneyRound(orders.reduce((s, o) => s + o.total, 0));
+    const fullCounts = activeItems.map((it) => it.qty);
+    const singleEval = evaluateOrder(fullCounts, subModel);
     const single = singleEval && singleEval.feasible ? { ...singleEval } : null;
+    if (single) {
+      const sp = single.code ? subModel.profiles.find((p) => p.code === single.code) : null;
+      const sEv = evaluateOrder(fullCounts, subModel, sp ? [sp] : []);
+      const singleOrderObj = sEv && sEv.feasible ? buildOrderObject(subModel, activeItems, fullCounts, sEv) : null;
+      if (singleOrderObj && (!orders.length || totalPay > singleOrderObj.total + 1e-6 || (orders.length > 1 && totalPay >= singleOrderObj.total - 1e-6))) {
+        finalOrders = [singleOrderObj];
+        totalPay = singleOrderObj.total;
+      }
+    }
     return {
-      orders,
+      orders: finalOrders,
       total: totalPay,
       single,
       leftover,
       savingsVsSingle: single ? moneyRound(single.total - totalPay) : 0,
-      exact: ok ? !!res.exact : false,
+      exact: finalOrders === orders && ok ? !!res.exact : !!ok && finalOrders.length === orders.length ? !!res.exact : false,
       jsMs: Date.now() - t0,
     };
   }
@@ -6118,8 +6332,9 @@ input {
         };
         const validChips = model.profiles.map((p) => {
           const net = p.netDiscount != null ? p.netDiscount : moneyRound(p.totalBase - p.totalWith);
-          const title = `${p.code}：相对券前价净省 ${formatMoney(net)}${tierText(p)}${p.summary ? `\n${p.summary}` : ''}`;
-          return `<span class="cm-code-chip cm-code-ok" title="${esc(title)}">${esc(p.code)} <b>-${esc(formatMoney(net))}</b></span>`;
+          const chipVal = (net <= 0.005 && p.codeFreeShip) ? '免邮' : ('-' + esc(formatMoney(net)));
+          const title = `${p.code}：${net <= 0.005 && p.codeFreeShip ? '实测可触发免邮（商品小计无额外减免）' : `相对无券基线商品增量净省 ${formatMoney(net)}`}${tierText(p)}${p.summary ? `\n${p.summary}` : ''}`;
+          return `<span class="cm-code-chip cm-code-ok" title="${esc(title)}">${esc(p.code)} <b>${chipVal}</b></span>`;
         }).join('');
         const invalidChips = (model.invalid || []).slice(0, 80).map((p) => {
           const title = `${p.code}：${p.reason || '不可用'}`;
@@ -6163,7 +6378,7 @@ input {
   }
 
 
-  function renderOrderCard(order, idx) {
+  function renderOrderCard(order, idx, planCtx) {
     const opt = state.optimizer;
     const applying = state.applying;
     const busy = !!(applying && applying.status === 'pending') || state.restoring || opt.status === 'running';
@@ -6217,7 +6432,9 @@ input {
     const regularBase = order.regularBaseSubtotal != null ? order.regularBaseSubtotal : order.baseSubtotal;
     let shipDetail;
     if (order.freeShip) {
-      if (order.shipBasis === 'brand') {
+      if (order.shipBasis === 'code') {
+        shipDetail = '优惠码实测触发免邮（使用该码且达券门槛时运费免除）';
+      } else if (order.shipBasis === 'brand') {
         shipDetail = `确认参与活动的普通商品券前小计 ${formatMoney(regularBase)} ≥ 活动门槛 ${formatMoney(model.brandPromoMin || 0)}`;
       } else {
         shipDetail = `券前小计 ${formatMoney(order.baseSubtotal)} ≥ ${formatMoney(model.freeShippingMin)}`;
@@ -6234,15 +6451,23 @@ input {
     }
     breakdown.push(`<div class="cm-breakdown-row"><span>运费（${esc(shipDetail)}）</span><span>${order.shipping > 0 ? esc(formatMoney(order.shipping)) : '免费'}</span></div>`);
     breakdown.push(`<div class="cm-breakdown-row cm-total"><span>预计实付</span><span>${esc(formatMoney(order.total))}</span></div>`);
+    const isSinglePlan = !!(planCtx && planCtx.singlePlan);
+    const notBetter = !!(planCtx && planCtx.planNotBetter);
+    const limitBlocked = order.shipLimitOk === false;
+    const btnLabel = isPending ? '应用中…'
+      : (limitBlocked ? '超出单包承运上限，不可应用'
+        : (notBetter ? '保持现状更划算，无需应用'
+          : (isSinglePlan ? (order.code ? `应用整单优惠码 ${esc(order.code)}` : '应用整单优惠') : (order.code ? `应用此拆分（用码 ${esc(order.code)}）` : '应用此拆分'))));
     return `
       <div class="cm-cart">
         <div class="cm-cart-head">
-          <span class="cm-cart-title">拆单 ${idx + 1} ${codeBadge}</span>
+          <span class="cm-cart-title">${isSinglePlan ? '整单方案' : `拆单 ${idx + 1}`} ${codeBadge}</span>
           <span class="cm-cart-total">${esc(formatMoney(order.total))}</span>
         </div>
         <ul class="cm-cart-items">${rows}</ul>
         <div class="cm-breakdown">${breakdown.join('')}</div>
-        <button class="cm-apply-btn" data-action="apply" data-cart-idx="${idx}" ${busy || opt.dirty ? 'disabled' : ''}>${isPending ? '应用中…' : (order.code ? `应用此拆分（用码 ${esc(order.code)}）` : '应用此拆分')}</button>
+        ${limitBlocked ? '<p class="cm-warning">⚠ 此单超出承运商重量/金额上限，无法正常发货，请勿按此应用。</p>' : ''}
+        <button class="cm-apply-btn" data-action="apply" data-cart-idx="${idx}" ${busy || opt.dirty || notBetter || limitBlocked ? 'disabled' : ''}>${btnLabel}</button>
         ${isError ? `<p class="cm-warning">⚠ ${esc(applying.error)}</p>` : ''}
       </div>`;
   }
@@ -6287,9 +6512,17 @@ input {
     if (plan.orders.some((o) => !o.freeShip)) {
       warnings.push(`有拆单未达到免邮条件（券前小计门槛 ${formatMoney(model.freeShippingMin)}${model.isCN && Number(model.brandPromoMin) > 0 ? `；品牌活动门槛 ${formatMoney(model.brandPromoMin)}` : ''}），已按设置计入运费（实际运费以 iHerb 结算页为准）。`);
     }
+    const curTotal = opt.initialCart && Number.isFinite(Number(opt.initialCart.cartTotal)) ? Number(opt.initialCart.cartTotal) : null;
+    const planNotBetter = curTotal != null && Number(plan.total) >= curTotal - 0.005;
+    if (planNotBetter) {
+      warnings.push('按当前实测计算，该方案预计实付不比你保持当前购物车原样（含已生效原券）更便宜。为避免白拆或丢掉原优惠，已禁用自动应用按钮；如商品或活动刚变动请点「强制重测」。');
+    }
+    const shipLimitNote = (Number(model.shipMaxWeightKg) > 0 || Number(model.shipMaxAmount) > 0)
+      ? `已按承运商单包配送上限建模${Number(model.shipMaxWeightKg) > 0 ? `：单包重量 ≤ ${model.shipMaxWeightKg} 公斤` : ''}${Number(model.shipMaxAmount) > 0 ? `、金额 ≤ ${formatMoney(model.shipMaxAmount)}` : ''}，超限包裹不纳入可下单方案。`
+      : '';
     const savingsParts = [];
-    if (opt.initialCart && Number.isFinite(Number(opt.initialCart.cartTotal))) {
-      const cur = Number(opt.initialCart.cartTotal);
+    if (curTotal != null) {
+      const cur = curTotal;
       if (cur > plan.total + 0.005) savingsParts.push(`比当前购物车省 <strong>${esc(formatMoney(cur - plan.total))}</strong>`);
     }
     if (plan.single && plan.single.total > plan.total + 0.005) {
@@ -6299,12 +6532,13 @@ input {
     const allFreeShip = plan.orders.length > 0 && plan.orders.every((o) => o.freeShip);
     const summary = `共 ${plan.orders.length} 单 · 预计实付 <strong>${esc(formatMoney(plan.total))}</strong>${allExempt ? ' · 全部免税' : ''}${allFreeShip ? ' · 全部免邮' : ''}${savingsParts.length ? ` · ${savingsParts.join(' · ')}` : ''}${plan.exact ? ' · 已全局精确求解' : ' · 多起点优化求解'}`;
     const warningHtml = warnings.map((w) => `<p class="cm-warning">${esc(w)}</p>`).join('');
-    const cards = plan.orders.map((o, idx) => renderOrderCard(o, idx)).join('');
+    const cards = plan.orders.map((o, idx) => renderOrderCard(o, idx, { singlePlan: plan.orders.length === 1, planNotBetter })).join('');
     return `
       <section class="cm-section">
         <div class="cm-section-head">
-          <h2>最优拆单 + 优惠码方案</h2>
+          <h2>${plan.orders.length === 1 ? '整单最优用券方案（无需拆单）' : '最优拆单 + 优惠码方案'}</h2>
           <p>${summary}</p>
+          ${shipLimitNote ? `<p class="cm-opt-note">${esc(shipLimitNote)}</p>` : ''}
         </div>
         ${warningHtml}
         ${opt.dirty ? '<p class="cm-warning" style="color:#b91c1c;font-weight:600;">⚠ 方案已过期标灰：购物车商品价格/数量或实测范围已变化，不可直接应用。请点击「智能匹配」或「强制重测」更新方案。</p>' : ''}

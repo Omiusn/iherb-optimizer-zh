@@ -1,0 +1,174 @@
+{
+ "currencyCode": "CNY",
+ "languageCode": "zh-CN",
+ "country": {
+  "countryCode": "CN"
+ },
+ "subTotal": "¥348.01",
+ "subTotalRawAmount": 348.01,
+ "adjustedSubTotal": "¥307.84",
+ "adjustedSubTotalRawAmount": 307.84,
+ "orderTotal": null,
+ "orderTotalAmount": 272.42,
+ "cartTotal": "¥272.42",
+ "shippingTotal": "免费",
+ "shippingTotalDecimal": 0,
+ "freeShippingLocalCurrencyThreshold": 288,
+ "freeShippingRatio": 100,
+ "freeShippingGap": null,
+ "proceedToCheckout": true,
+ "weightTotalKg": "0.95",
+ "weightTotal": "2.10",
+ "promoCode": null,
+ "appliedCouponCodeType": 1,
+ "orderDiscount": {
+  "couponCode": "GOLDCN",
+  "couponCodeType": 1,
+  "discountText": "GOLDCN不符合条件",
+  "discountMessage": "加入 <b>¥151.99</b>，即可使用 GOLDCN 解锁 <b>10%</b> 优惠。 (总计：¥348.01 )",
+  "codeStateDisplayText": "未生效",
+  "rawAmount": 0,
+  "appliedToProductsCount": 0,
+  "appliedToProducts": "已应用到 0 个商品",
+  "validApplied": false,
+  "notApplicable": false,
+  "eligibleSubtotal": {
+   "text": "符合条件的小计金额",
+   "amount": "¥348.01",
+   "tooltip": "这是购物车中适用于折扣码的商品总价。"
+  }
+ },
+ "invalidPromoCodeMessage": "加入 <b>¥151.99</b>，即可使用 GOLDCN 解锁 <b>10%</b> 优惠。 (GOLDCN)",
+ "cartDiscount": [
+  {
+   "discountType": 50,
+   "discountValue": null,
+   "discountValueType": 0,
+   "discountMessage": null,
+   "eligibleMessage": "您尚未满足促销条件。"
+  }
+ ],
+ "autoPromoCode": null,
+ "promoProgressBar": {
+  "code": "GOLDCN",
+  "message": "只差 <b>¥151.99</b> 即可使用折扣码 GOLDCN 立享 10% 优惠",
+  "tooltip": "使用 GOLDCN，订单满 ¥500.00 即享 10% 优惠。",
+  "ratio": 69
+ },
+ "dutyAndTax": {
+  "dutiesAndTaxes": {
+   "content": "-¥35.42 （免税）",
+   "discountAmount": 35.42,
+   "rawAmount": 0
+  }
+ },
+ "taxFreeLocalCurrencyThreshold": null,
+ "shippingMethodList": [
+  {
+   "serviceId": "402",
+   "isSelected": true,
+   "isFree": true,
+   "availableStatus": 0,
+   "shippingFreeDisplayName": "免费运送",
+   "freeShippingLocalCurrencyThreshold": "288",
+   "shippingCost": {
+    "rawAmount": 0
+   },
+   "shippingRules": [
+    "<span class='free-shipping'><span style='color: #2C7500;'><strong>订单满 ¥288.00 免运费</strong></span></span>"
+   ],
+   "additionalInfoList": [
+    "<span class=\"additional-info\">全程跟踪。不超过 ¥1,744.90 以及 20 磅（9.07 公斤）。<br><strong>在中国海关清关时需要身份证复印件。为了避免清关延误，</strong> <a href=\"https://hk.sf-express.com/hk/sc/clearance?type=upload\">请点此前往顺丰上传</a></span>"
+   ]
+  }
+ ],
+ "lineItems": [
+  {
+   "productId": 71027,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "CGN-01060",
+   "listPrice": "¥187.34",
+   "listPriceRawAmount": 187.34,
+   "priceRawAmount": 187.34,
+   "adjustedTotal": "¥187.34",
+   "adjustedTotalRawAmount": 187.34,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [],
+   "productInfo": {
+    "weightKg": "0.56",
+    "weight": "1.24",
+    "brandCode": "CGN",
+    "partNumber": "CGN-01060"
+   }
+  },
+  {
+   "productId": 96338,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "维生素 C，Quali®-C，1,000 毫克，60 粒素食胶囊",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "LKN-01409",
+   "listPrice": "¥64.48",
+   "listPriceRawAmount": 64.48,
+   "priceRawAmount": 48.36,
+   "adjustedTotal": "¥48.36",
+   "adjustedTotalRawAmount": 48.36,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [
+    {
+     "discountType": 1,
+     "discountValue": 25,
+     "discountValueType": 0,
+     "amount": 16.12,
+     "discountDisplayType": "特价",
+     "discountedQuantity": 1
+    }
+   ],
+   "productInfo": {
+    "weightKg": "0.09",
+    "weight": "0.2",
+    "brandCode": "CGN",
+    "partNumber": "LKN-01409"
+   }
+  },
+  {
+   "productId": 69569,
+   "quantity": 1,
+   "selected": true,
+   "isAvailable": true,
+   "displayName": "维生素 C 软糖，含来自全 β-胡萝卜素的维生素 A，橙味，90 粒素食软糖",
+   "brandName": "California Gold Nutrition",
+   "brandCode": "CGN",
+   "partNumber": "CGN-01092",
+   "listPrice": "¥96.19",
+   "listPriceRawAmount": 96.19,
+   "priceRawAmount": 72.14,
+   "adjustedTotal": "¥72.14",
+   "adjustedTotalRawAmount": 72.14,
+   "maxAvailableQuantity": 5,
+   "lineItemDiscount": [
+    {
+     "discountType": 1,
+     "discountValue": 25,
+     "discountValueType": 0,
+     "amount": 24.05,
+     "discountDisplayType": "特价",
+     "discountedQuantity": 1
+    }
+   ],
+   "productInfo": {
+    "weightKg": "0.30",
+    "weight": "0.66",
+    "brandCode": "CGN",
+    "partNumber": "CGN-01092"
+   }
+  }
+ ]
+}

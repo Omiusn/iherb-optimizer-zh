@@ -4,19 +4,20 @@
 // Binary protocol (all little-endian):
 // Input:
 //   [0..8] magic b"IHOPT001"
-//   u32 version (1, 2 or 3)
+//   u32 version (1, 2, 3 or 4)
 //   u8 is_cn, u8 decimals, u8 pad, u8 pad
 //   f64 tax_rate, tax_free_max, free_shipping_min, shipping_fee, brand_promo_min
 //   u32 n_items; per item: u32 qty, f64 list_unit, f64 base_unit,
 //     u8 flags(1=isSpecial,2=brandQualifier), pad[3],
 //     u8 has_base_rule, u8 n_steps, pad[2], n_steps x f64 pct
 //   u32 n_profiles; per profile:
-//     u8 flags(1=rateModel,2=discountBaseBase,4=firstOrderOnly), pad[3],
+//     u8 flags(1=rateModel,2=discountBaseBase,4=firstOrderOnly,8=codeFreeShip), pad[3],
 //     u32 max_uses, f64 threshold, u32 n_tiers,
 //     tiers: f64 min, f64 pct (NaN = null), eligible n_items bytes,
 //     unit_price n_items f64
 //   v2 tail (version>=2): per profile u32 fixed_off_minor, u32 cap_minor
-//   v3 tail (version==3): n_items x f64 qual_unit_price (NaN/non-finite = none)
+//   v3 tail (version>=3): n_items x f64 qual_unit_price (NaN/non-finite = none)
+//   v4 tail (version>=4): n_items x f64 unit_weight_kg + f64 ship_max_weight_kg + f64 ship_max_amount
 // Output:
 //   u8 status (0 ok, 1 error); if error: u32 len + utf8 bytes
 //   ok: u8 exact, u32 n_orders; per order: i32 profile_index(-1 none),
@@ -263,6 +264,7 @@ struct Item {
     has_rule: bool,
     steps: Vec<f64>,
     qual_unit_micro: Option<i64>,
+    unit_weight_kg: f64,
 }
 
 #[derive(Clone)]
@@ -279,6 +281,7 @@ struct Prof {
     tiers: Vec<(i64, i64)>, // (min_minor, pct e4)
     eligible: Vec<u8>,
     unit_micro: Vec<i64>,
+    code_free_ship: bool,
 }
 
 #[derive(Clone)]
@@ -296,6 +299,7 @@ struct Class {
     tiers: Vec<(i64, i64)>,
     unit_micro: Vec<i64>,
     eligible: Vec<u8>,
+    code_free_ship: bool,
 }
 
 #[derive(Clone)]
@@ -407,6 +411,11 @@ struct Solver {
     ship_minor: i64,
     brand_promo_minor: i64,
     is_cn: bool,
+    unit_weight_g: Vec<i64>,
+    ship_max_weight_g: i64,
+    ship_max_amount_minor: i64,
+    enforce_weight_cap: bool,
+    enforce_amount_cap: bool,
     line_base: Vec<Vec<i64>>,
     line_list: Vec<Vec<i64>>,
     line_price: Vec<Vec<i64>>,
@@ -484,6 +493,7 @@ impl Solver {
         let mut line_price: Vec<Vec<i64>> = Vec::with_capacity(m);
         let mut reg_base: Vec<Vec<i64>> = Vec::with_capacity(m);
         let mut qual: Vec<u8> = Vec::with_capacity(m);
+        let mut unit_weight_g: Vec<i64> = Vec::with_capacity(m);
         let list_price: Vec<f64> = active.iter().map(|&g| items[g].list_price).collect();
         let base_price: Vec<f64> = active.iter().map(|&g| items[g].base_price).collect();
 
@@ -513,7 +523,18 @@ impl Solver {
             line_price.push(lp);
             reg_base.push(rb);
             qual.push(if it.qual && !it.is_special { 1 } else { 0 });
+            unit_weight_g.push((it.unit_weight_kg.max(0.0) * 1000.0).round() as i64);
         }
+        let mut max_single_unit_g = 0i64;
+        let mut max_single_base_minor = 0i64;
+        for g in 0..m {
+            if unit_weight_g[g] > max_single_unit_g { max_single_unit_g = unit_weight_g[g]; }
+            if line_base[g][1] > max_single_base_minor { max_single_base_minor = line_base[g][1]; }
+        }
+        let ship_max_weight_g = (cfg.ship_max_weight_kg.max(0.0) * 1000.0).round() as i64;
+        let ship_max_amount_minor = (cfg.ship_max_amount.max(0.0) * scale as f64).round() as i64;
+        let enforce_weight_cap = ship_max_weight_g > 0 && max_single_unit_g <= ship_max_weight_g;
+        let enforce_amount_cap = ship_max_amount_minor > 0 && max_single_base_minor <= ship_max_amount_minor;
 
         // Price-class grouping.
         let mut class_map: HashMap<String, usize> = HashMap::new();
@@ -540,6 +561,7 @@ impl Solver {
                         tiers: p.tiers.clone(),
                         unit_micro: p.unit_micro.clone(),
                         eligible: p.eligible.clone(),
+                        code_free_ship: p.code_free_ship,
                     });
                     cid
                 }
@@ -685,6 +707,11 @@ impl Solver {
             ship_minor,
             brand_promo_minor,
             is_cn: cfg.is_cn,
+            unit_weight_g,
+            ship_max_weight_g,
+            ship_max_amount_minor,
+            enforce_weight_cap,
+            enforce_amount_cap,
             line_base,
             line_list,
             line_price,
@@ -714,6 +741,28 @@ impl Solver {
         }
     }
 
+    fn gc_weight_g(&self, gc: &[i64]) -> i64 {
+        let mut w = 0i64;
+        for g in 0..self.m {
+            if gc[g] != 0 { w += self.unit_weight_g[g] * gc[g]; }
+        }
+        w
+    }
+
+    fn ship_limits_ok(&self, base_minor: i64, weight_g: i64) -> bool {
+        if self.enforce_weight_cap && weight_g > self.ship_max_weight_g { return false; }
+        if self.enforce_amount_cap && base_minor > self.ship_max_amount_minor { return false; }
+        true
+    }
+
+    fn is_feasible_coupon(&self, gross_minor: i64, base_minor: i64, weight_g: i64) -> bool {
+        (self.is_cn || gross_minor <= self.tax_free_minor) && self.ship_limits_ok(base_minor, weight_g)
+    }
+
+    fn is_feasible_base(&self, base_minor: i64, weight_g: i64) -> bool {
+        (self.is_cn || base_minor <= self.tax_free_minor) && self.ship_limits_ok(base_minor, weight_g)
+    }
+
     fn gc_totals(&self, gc: &[i64]) -> (i64, i64, i64, bool) {
         let mut list_minor = 0i64;
         let mut base_minor = 0i64;
@@ -734,7 +783,7 @@ impl Solver {
         (list_minor, base_minor, reg_base_minor, has_qual)
     }
 
-    fn compute_final(&self, base_minor: i64, reg_base_minor: i64, has_qual: bool, gross_minor: i64) -> Final {
+    fn compute_final(&self, base_minor: i64, reg_base_minor: i64, has_qual: bool, gross_minor: i64, code_free_ship: bool) -> Final {
         let mut pre_tax = gross_minor;
         let mut exempt = false;
         let mut goods_cost = gross_minor;
@@ -745,7 +794,8 @@ impl Solver {
                 goods_cost = pre_tax;
             }
         }
-        let free_ship = base_minor >= self.free_ship_minor
+        let free_ship = code_free_ship
+            || base_minor >= self.free_ship_minor
             || (self.is_cn
                 && self.brand_promo_minor > 0
                 && has_qual
@@ -798,20 +848,27 @@ impl Solver {
             }
             let eg = &self.class_elig_g[pc.id];
             let mut raw_disc = 0i64;
+            let mut any_elig = false;
             for &g in nz.iter() {
                 let k = gc[g];
                 if eg[g] != 0 {
+                    any_elig = true;
                     let val = if pc.base_flag {
                         self.line_base[g][k as usize]
                     } else {
                         self.line_price[g][k as usize]
                     };
                     let disc = round_half_up(val * e4, 1_000_000);
+                    let list_after = val - disc;
+                    let after = self.line_base[g][k as usize].min(list_after);
                     raw_disc += disc;
-                    gross += val - disc;
+                    gross += after;
                 } else {
                     gross += self.line_base[g][k as usize];
                 }
+            }
+            if !any_elig {
+                return None;
             }
             if pc.has_cap && raw_disc > pc.cap_minor {
                 gross += raw_disc - pc.cap_minor;
@@ -843,15 +900,15 @@ impl Solver {
             }
         }
 
-        let f = self.compute_final(base_minor, reg_base_minor, has_qual, gross);
+        let f = self.compute_final(base_minor, reg_base_minor, has_qual, gross, pc.code_free_ship);
         Some(f)
     }
 
     fn compute_summary(&mut self, gc: &[i64]) -> Summary {
         self.sum_eval_calls += 1;
         let (list_minor, base_minor, reg_base_minor, has_qual) = self.gc_totals(gc);
-        let f0 = self.compute_final(base_minor, reg_base_minor, has_qual, base_minor);
-        let none_feas = self.is_cn || base_minor <= self.tax_free_minor;
+        let f0 = self.compute_final(base_minor, reg_base_minor, has_qual, base_minor, false);
+        let none_feas = self.is_feasible_base(base_minor, self.gc_weight_g(gc));
         let mut u_cost = if none_feas { f0.total } else { INF };
         let mut u_prof: i32 = -1;
         let mut u_save = 0i64;
@@ -863,7 +920,7 @@ impl Solver {
         for &cid in self.relevant_classes.iter() {
             let pc = &self.classes[cid];
             if let Some(r) = self.eval_class_minor(gc, list_minor, base_minor, reg_base_minor, has_qual, pc) {
-                let feasible = self.is_cn || r.gross <= self.tax_free_minor;
+                let feasible = self.is_feasible_coupon(r.gross, base_minor, self.gc_weight_g(gc));
                 if feasible {
                     cls_cost[cid] = r.total;
                     cls_save[cid] = base_minor - r.gross;
@@ -990,10 +1047,10 @@ impl Solver {
     fn eval_strict(&mut self, gc: &[i64], prof_idx: i32) -> Option<StrictEv> {
         let (list_minor, base_minor, reg_base_minor, has_qual) = self.gc_totals(gc);
         if prof_idx < 0 {
-            let f = self.compute_final(base_minor, reg_base_minor, has_qual, base_minor);
+            let f = self.compute_final(base_minor, reg_base_minor, has_qual, base_minor, false);
             return Some(StrictEv {
                 total: f.total,
-                feasible: self.is_cn || base_minor <= self.tax_free_minor,
+                feasible: self.is_feasible_base(base_minor, self.gc_weight_g(gc)),
                 profile_index: -1,
             });
         }
@@ -1005,7 +1062,7 @@ impl Solver {
         let r = self.eval_class_minor(gc, list_minor, base_minor, reg_base_minor, has_qual, pc)?;
         Some(StrictEv {
             total: r.total,
-            feasible: self.is_cn || r.gross <= self.tax_free_minor,
+            feasible: self.is_feasible_coupon(r.gross, base_minor, self.gc_weight_g(gc)),
             profile_index: prof_idx,
         })
     }
@@ -1767,6 +1824,8 @@ impl Solver {
         starts.push(self.greedy_start(&by_list_desc, true));
         starts.push(self.greedy_start(&by_list_desc, false));
         starts.push(self.greedy_start(&by_list_asc, true));
+        let whole_gc_start: Vec<i64> = self.active.iter().map(|&ai| self.q[ai]).collect();
+        starts.push(vec![whole_gc_start]);
 
         unsafe { DIAG_STAGE = 2 };
         let mut rng = Rng::new(20261226);
@@ -2235,43 +2294,33 @@ fn solve_all(solver: &mut Solver) -> PlanResult {
         }
     }
     if !h_ok {
-        // Fallback: each unit in its own order with best unlimited profile.
-        let mut oo: Vec<Vec<i64>> = Vec::new();
-        let mut cp: Vec<i32> = Vec::new();
-        for i in 0..solver.n {
-            for _k2 in 0..solver.q[i] {
-                let mut c = vec![0i64; solver.n];
-                c[i] = 1;
-                let gc: Vec<i64> = solver.active.iter().map(|&ai| c[ai]).collect();
-                let s = solver.summary_from_gc(&gc, solver.active_gc_to_idx(&gc));
-                oo.push(c);
-                cp.push(s.u_prof);
+        // Fallback: whole cart as ONE order with best profile (never fragment into 1-unit orders with N shipping fees).
+        let mut full_c = vec![0i64; solver.n];
+        for g in 0..solver.m {
+            full_c[solver.active[g]] = solver.q[solver.active[g]];
+        }
+        let gc_full: Vec<i64> = solver.active.iter().map(|&ai| full_c[ai]).collect();
+        let mut best_p: i32 = -1;
+        let ev0 = solver.eval_strict(&gc_full, -1);
+        let mut best_tot = ev0.as_ref().map(|e| e.total).unwrap_or(0);
+        let mut best_feas = ev0.as_ref().map(|e| e.feasible).unwrap_or(false);
+        for pi in 0..solver.profs.len() {
+            let pidx = pi as i32;
+            if let Some(e) = solver.eval_strict(&gc_full, pidx) {
+                if !e.feasible { continue; }
+                if !best_feas || e.total < best_tot {
+                    best_tot = e.total;
+                    best_p = pidx;
+                    best_feas = true;
+                }
             }
         }
-        let mut ev_sum = 0i64;
-        let mut order_totals: Vec<i64> = Vec::with_capacity(oo.len());
-        for j in 0..oo.len() {
-            let gc: Vec<i64> = solver.active.iter().map(|&ai| oo[j][ai]).collect();
-            let ev = solver.eval_strict(&gc, cp[j]);
-            let total = match ev {
-                Some(e) if e.feasible => e.total,
-                Some(e) => e.total,
-                None => 0,
-            };
-            ev_sum += total;
-            order_totals.push(total);
-        }
-        let orders = oo
-            .iter()
-            .zip(cp.iter())
-            .zip(order_totals.iter())
-            .map(|((c, &pidx), &total_minor)| PlanOrder {
-                counts: c.iter().map(|v| *v as u32).collect(),
-                pidx,
-                total_minor,
-            })
-            .collect();
-        return PlanResult { exact: false, total_minor: ev_sum, orders };
+        let orders = vec![PlanOrder {
+            counts: full_c.iter().map(|v| *v as u32).collect(),
+            pidx: best_p,
+            total_minor: best_tot,
+        }];
+        return PlanResult { exact: false, total_minor: best_tot, orders };
     }
 
     let mut best_orders = orders_full_h;
@@ -2325,6 +2374,8 @@ struct Config {
     free_shipping_min: f64,
     shipping_fee: f64,
     brand_promo_min: f64,
+    ship_max_weight_kg: f64,
+    ship_max_amount: f64,
     items: Vec<Item>,
     profiles: Vec<Prof>,
 }
@@ -2333,6 +2384,7 @@ fn make_class_key(p: &Prof) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push(if p.use_rate { "1" } else { "0" }.to_string());
     parts.push(if p.base_flag { "1" } else { "0" }.to_string());
+    parts.push(if p.code_free_ship { "1" } else { "0" }.to_string());
     parts.push(p.threshold_minor.to_string());
     parts.push(p.fixed_off_minor.to_string());
     parts.push(if p.has_cap { "1" } else { "0" }.to_string());
@@ -2350,7 +2402,7 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
         return Err("bad magic".to_string());
     }
     let version = r.u32()?;
-    if version != 1 && version != 2 && version != 3 {
+    if version < 1 || version > 4 {
         return Err(format!("unsupported version {}", version));
     }
     let is_cn = r.u8()? != 0;
@@ -2406,6 +2458,7 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
             has_rule,
             steps,
             qual_unit_micro: None,
+            unit_weight_kg: 0.0,
         });
     }
 
@@ -2451,6 +2504,7 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
         let use_rate = (flags & 1) != 0 && n_tiers > 0;
         let base_flag = (flags & 2) != 0;
         let first = (flags & 4) != 0;
+        let code_free_ship = (flags & 8) != 0;
         let max_uses = 0i64.max(max_uses_raw).min(1_000_000);
         let threshold_minor = (threshold * scale as f64).round() as i64;
         profiles.push(Prof {
@@ -2466,6 +2520,7 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
             tiers,
             eligible,
             unit_micro,
+            code_free_ship,
         });
     }
 
@@ -2492,8 +2547,8 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
         prof.cap_minor = if prof.has_cap { cap_raw } else { 0 };
     }
 
-    // v3 tail: n_items x f64 qual_unit_price (NaN/non-finite = None, do not override default).
-    if version == 3 {
+    // v3 tail (version>=3): n_items x f64 qual_unit_price (NaN/non-finite = None, do not override default).
+    if version >= 3 {
         if input.len() - r.pos < n_items * 8 {
             return Err("v3 qual price tail truncated".to_string());
         }
@@ -2501,6 +2556,23 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
             let u = r.f64()?;
             it.qual_unit_micro = if u.is_finite() { Some(micro(u)) } else { None };
         }
+    }
+
+    // v4 tail (version>=4): n_items x f64 unit_weight_kg + f64 ship_max_weight_kg + f64 ship_max_amount
+    let mut ship_max_weight_kg = 0.0f64;
+    let mut ship_max_amount = 0.0f64;
+    if version >= 4 {
+        if input.len() - r.pos < n_items * 8 + 16 {
+            return Err("v4 tail truncated".to_string());
+        }
+        for it in items.iter_mut() {
+            let w = r.f64()?;
+            it.unit_weight_kg = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+        }
+        let mw = r.f64()?;
+        let ma = r.f64()?;
+        ship_max_weight_kg = if mw.is_finite() && mw > 0.0 { mw } else { 0.0 };
+        ship_max_amount = if ma.is_finite() && ma > 0.0 { ma } else { 0.0 };
     }
 
     if r.pos != input.len() {
@@ -2515,6 +2587,8 @@ fn parse_config(input: &[u8]) -> Result<Config, String> {
         free_shipping_min,
         shipping_fee,
         brand_promo_min,
+        ship_max_weight_kg,
+        ship_max_amount,
         items,
         profiles,
     })
