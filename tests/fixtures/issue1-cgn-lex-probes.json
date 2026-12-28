@@ -1,0 +1,986 @@
+{
+  "description": "脱敏自 Issue #1 同两件商品（CGN-01060 + LEX-24076）真实访客会话测量：仅 YR26END/25SFQ4 实测可用，其余返回真实失败原因并带通用 eligibleMessage",
+  "baseCart": {
+    "currencyCode": "CNY",
+    "country": "CN",
+    "subTotal": 371.64,
+    "adjustedSubTotal": 371.64,
+    "shippingTotalDecimal": 0.0,
+    "shippingFree": true,
+    "shippingFee": 0,
+    "freeShippingThreshold": 288.0,
+    "taxFreeThreshold": null,
+    "promoCode": null,
+    "promoCodeType": null,
+    "promoDiscount": null,
+    "invalidPromoCodeMessage": null,
+    "cartDiscount": [],
+    "duty": {
+      "content": "-¥42.76 （免税）",
+      "discountAmount": 42.76,
+      "rawAmount": 0
+    },
+    "lineItems": [
+      {
+        "productId": 71027,
+        "quantity": 1,
+        "selected": true,
+        "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+        "brandName": "California Gold Nutrition",
+        "brandCode": "CGN",
+        "partNumber": "CGN-01060",
+        "listPrice": 187.34,
+        "priceRawAmount": 187.34,
+        "adjustedTotal": 187.34,
+        "available": true,
+        "qual": false,
+        "discounts": []
+      },
+      {
+        "productId": 97643,
+        "quantity": 1,
+        "selected": true,
+        "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+        "brandName": "Life Extension",
+        "brandCode": "LEX",
+        "partNumber": "LEX-24076",
+        "listPrice": 184.3,
+        "priceRawAmount": 184.3,
+        "adjustedTotal": 184.3,
+        "available": true,
+        "qual": false,
+        "discounts": []
+      }
+    ]
+  },
+  "probes": [
+    {
+      "code": "YR26END",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "YR26END",
+        "validApplied": true,
+        "rawAmount": 92.92,
+        "invalidMessage": null,
+        "message": ""
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 278.72,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "YR26END",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "YR26END",
+          "couponCodeType": 1,
+          "rawAmount": 92.92,
+          "validApplied": true,
+          "appliedToProductsCount": 2,
+          "discountMessage": "使用 25% 折扣，节省 <b>¥92.92</b> ！",
+          "discountText": "",
+          "tooltipTitle": "",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": null,
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": 25,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "",
+            "appliedToProductsCount": 2
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 140.5,
+            "available": true,
+            "qual": false,
+            "discounts": [
+              {
+                "type": 50,
+                "amount": 46.84,
+                "value": 25.0,
+                "valueType": 0,
+                "displayType": "",
+                "message": ""
+              }
+            ]
+          },
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 138.22,
+            "available": true,
+            "qual": false,
+            "discounts": [
+              {
+                "type": 50,
+                "amount": 46.08,
+                "value": 25.0,
+                "valueType": 0,
+                "displayType": "",
+                "message": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "code": "25SFQ4",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "25SFQ4",
+        "validApplied": true,
+        "rawAmount": 55.75,
+        "invalidMessage": null,
+        "message": ""
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 315.89,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "25SFQ4",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "25SFQ4",
+          "couponCodeType": 1,
+          "rawAmount": 55.75,
+          "validApplied": true,
+          "appliedToProductsCount": 2,
+          "discountMessage": "15% 优惠，可节省 <b>¥55.75</b> ！只差 <b>¥31.03</b> 即享 25.0% 优惠！",
+          "discountText": "",
+          "tooltipTitle": "",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": null,
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": 15,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "",
+            "appliedToProductsCount": 2
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 159.24,
+            "available": true,
+            "qual": false,
+            "discounts": [
+              {
+                "type": 50,
+                "amount": 28.1,
+                "value": 15.0,
+                "valueType": 0,
+                "displayType": "",
+                "message": ""
+              }
+            ]
+          },
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 156.65,
+            "available": true,
+            "qual": false,
+            "discounts": [
+              {
+                "type": 50,
+                "amount": 27.65,
+                "value": 15.0,
+                "valueType": 0,
+                "displayType": "",
+                "message": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "code": "DRB7Q4",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "DRB7Q4",
+        "validApplied": false,
+        "rawAmount": 0,
+        "appliedToProductsCount": 0,
+        "message": "购物车中的部分商品不符合优惠资格。",
+        "invalidMessage": "购物车中的部分商品不符合优惠资格。 (DRB7Q4)"
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 371.64,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "DRB7Q4",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "DRB7Q4",
+          "couponCodeType": 1,
+          "rawAmount": 0,
+          "validApplied": false,
+          "appliedToProductsCount": 0,
+          "discountMessage": "购物车中的部分商品不符合优惠资格。",
+          "discountText": "DRB7Q4不符合条件",
+          "tooltipTitle": "不符合资格的商品",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": "购物车中的部分商品不符合优惠资格。 (DRB7Q4)",
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": null,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "您尚未满足促销条件。",
+            "appliedToProductsCount": 0
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 184.3,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          },
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 187.34,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          }
+        ]
+      }
+    },
+    {
+      "code": "DRBERG15",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "DRBERG15",
+        "validApplied": false,
+        "rawAmount": 0,
+        "appliedToProductsCount": 0,
+        "message": "购物车中的部分商品不符合优惠资格。",
+        "invalidMessage": "购物车中的部分商品不符合优惠资格。 (DRBERG15)"
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 371.64,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "DRBERG15",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "DRBERG15",
+          "couponCodeType": 1,
+          "rawAmount": 0,
+          "validApplied": false,
+          "appliedToProductsCount": 0,
+          "discountMessage": "购物车中的部分商品不符合优惠资格。",
+          "discountText": "DRB7Q4不符合条件",
+          "tooltipTitle": "不符合资格的商品",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": "购物车中的部分商品不符合优惠资格。 (DRBERG15)",
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": null,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "您尚未满足促销条件。",
+            "appliedToProductsCount": 0
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 184.3,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          },
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 187.34,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          }
+        ]
+      }
+    },
+    {
+      "code": "GOLD100",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "GOLD100",
+        "validApplied": false,
+        "rawAmount": 0,
+        "appliedToProductsCount": 0,
+        "message": "加入 <b>¥299.48</b>，即可使用 GOLD100 解锁 <b>10%</b> 优惠。",
+        "invalidMessage": "加入 <b>¥299.48</b>，即可使用 GOLD100 解锁 <b>10%</b> 优惠。 (GOLD100)"
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 371.64,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "GOLD100",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "GOLD100",
+          "couponCodeType": 1,
+          "rawAmount": 0,
+          "validApplied": false,
+          "appliedToProductsCount": 0,
+          "discountMessage": "加入 <b>¥299.48</b>，即可使用 GOLD100 解锁 <b>10%</b> 优惠。",
+          "discountText": "DRB7Q4不符合条件",
+          "tooltipTitle": "不符合资格的商品",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": "加入 <b>¥299.48</b>，即可使用 GOLD100 解锁 <b>10%</b> 优惠。 (GOLD100)",
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": null,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "您尚未满足促销条件。",
+            "appliedToProductsCount": 0
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 184.3,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          },
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 187.34,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          }
+        ]
+      }
+    },
+    {
+      "code": "GOLD120",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "GOLD120",
+        "validApplied": false,
+        "rawAmount": 0,
+        "appliedToProductsCount": 0,
+        "message": "加入 <b>¥433.70</b>，即可使用 GOLD120 解锁 <b>10%</b> 优惠。",
+        "invalidMessage": "加入 <b>¥433.70</b>，即可使用 GOLD120 解锁 <b>10%</b> 优惠。 (GOLD120)"
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 371.64,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "GOLD120",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "GOLD120",
+          "couponCodeType": 1,
+          "rawAmount": 0,
+          "validApplied": false,
+          "appliedToProductsCount": 0,
+          "discountMessage": "加入 <b>¥433.70</b>，即可使用 GOLD120 解锁 <b>10%</b> 优惠。",
+          "discountText": "DRB7Q4不符合条件",
+          "tooltipTitle": "不符合资格的商品",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": "加入 <b>¥433.70</b>，即可使用 GOLD120 解锁 <b>10%</b> 优惠。 (GOLD120)",
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": null,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "您尚未满足促销条件。",
+            "appliedToProductsCount": 0
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 184.3,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          },
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 187.34,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          }
+        ]
+      }
+    },
+    {
+      "code": "GCCAPP",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "GCCAPP",
+        "validApplied": false,
+        "rawAmount": 0,
+        "appliedToProductsCount": 0,
+        "message": "优惠仅适用于特定设备。",
+        "invalidMessage": "优惠仅适用于特定设备。 (GCCAPP)"
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 371.64,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "GCCAPP",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "GCCAPP",
+          "couponCodeType": 1,
+          "rawAmount": 0,
+          "validApplied": false,
+          "appliedToProductsCount": 0,
+          "discountMessage": "优惠仅适用于特定设备。",
+          "discountText": "DRB7Q4不符合条件",
+          "tooltipTitle": "不符合资格的商品",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": "优惠仅适用于特定设备。 (GCCAPP)",
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": null,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "您尚未满足促销条件。",
+            "appliedToProductsCount": 0
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 184.3,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          },
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 187.34,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          }
+        ]
+      }
+    },
+    {
+      "code": "25GHASSAN",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "25GHASSAN",
+        "validApplied": false,
+        "rawAmount": 0,
+        "appliedToProductsCount": 0,
+        "message": "很抱歉，送货目的地不符合此优惠资格。",
+        "invalidMessage": "很抱歉，送货目的地不符合此优惠资格。 (25GHASSAN)"
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 371.64,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "25GHASSAN",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "25GHASSAN",
+          "couponCodeType": 1,
+          "rawAmount": 0,
+          "validApplied": false,
+          "appliedToProductsCount": 0,
+          "discountMessage": "很抱歉，送货目的地不符合此优惠资格。",
+          "discountText": "DRB7Q4不符合条件",
+          "tooltipTitle": "不符合资格的商品",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": "很抱歉，送货目的地不符合此优惠资格。 (25GHASSAN)",
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": null,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "您尚未满足促销条件。",
+            "appliedToProductsCount": 0
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 184.3,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          },
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 187.34,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          }
+        ]
+      }
+    },
+    {
+      "code": "HAYLEY25",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "HAYLEY25",
+        "validApplied": false,
+        "rawAmount": 0,
+        "appliedToProductsCount": 0,
+        "message": "加入 <b>¥98.14</b>，即可使用 HAYLEY25 解锁 <b>25%</b> 优惠。",
+        "invalidMessage": "加入 <b>¥98.14</b>，即可使用 HAYLEY25 解锁 <b>25%</b> 优惠。 (HAYLEY25)"
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 371.64,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "HAYLEY25",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "HAYLEY25",
+          "couponCodeType": 1,
+          "rawAmount": 0,
+          "validApplied": false,
+          "appliedToProductsCount": 0,
+          "discountMessage": "加入 <b>¥98.14</b>，即可使用 HAYLEY25 解锁 <b>25%</b> 优惠。",
+          "discountText": "DRB7Q4不符合条件",
+          "tooltipTitle": "不符合资格的商品",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": "加入 <b>¥98.14</b>，即可使用 HAYLEY25 解锁 <b>25%</b> 优惠。 (HAYLEY25)",
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": null,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "您尚未满足促销条件。",
+            "appliedToProductsCount": 0
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 184.3,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          },
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 187.34,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          }
+        ]
+      }
+    },
+    {
+      "code": "END20",
+      "ok": true,
+      "status": 200,
+      "probedAt": 1798449000000,
+      "applied": {
+        "code": "END20",
+        "validApplied": false,
+        "rawAmount": 0,
+        "appliedToProductsCount": 0,
+        "message": "很抱歉，送货目的地不符合此优惠资格。",
+        "invalidMessage": "很抱歉，送货目的地不符合此优惠资格。 (END20)"
+      },
+      "cart": {
+        "currencyCode": "CNY",
+        "country": "CN",
+        "subTotal": 371.64,
+        "adjustedSubTotal": 371.64,
+        "shippingTotalDecimal": 0.0,
+        "shippingFree": true,
+        "shippingFee": 0,
+        "freeShippingThreshold": 288.0,
+        "taxFreeThreshold": null,
+        "promoCode": "END20",
+        "promoCodeType": 1,
+        "promoDiscount": {
+          "couponCode": "END20",
+          "couponCodeType": 1,
+          "rawAmount": 0,
+          "validApplied": false,
+          "appliedToProductsCount": 0,
+          "discountMessage": "很抱歉，送货目的地不符合此优惠资格。",
+          "discountText": "DRB7Q4不符合条件",
+          "tooltipTitle": "不符合资格的商品",
+          "tooltipTexts": ""
+        },
+        "invalidPromoCodeMessage": "很抱歉，送货目的地不符合此优惠资格。 (END20)",
+        "cartDiscount": [
+          {
+            "discountType": 50,
+            "discountValue": null,
+            "discountValueType": 0,
+            "discountMessage": "",
+            "eligibleMessage": "您尚未满足促销条件。",
+            "appliedToProductsCount": 0
+          }
+        ],
+        "duty": {
+          "content": "-¥42.76 （免税）",
+          "discountAmount": 42.76,
+          "rawAmount": 0
+        },
+        "lineItems": [
+          {
+            "productId": 97643,
+            "quantity": 1,
+            "selected": true,
+            "title": "Curcumin Elite™ 姜黄提取物，60 粒素食胶囊",
+            "brandName": "Life Extension",
+            "brandCode": "LEX",
+            "partNumber": "LEX-24076",
+            "listPrice": 184.3,
+            "priceRawAmount": 184.3,
+            "adjustedTotal": 184.3,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          },
+          {
+            "productId": 71027,
+            "quantity": 1,
+            "selected": true,
+            "title": "运动型，L-谷氨酰胺粉，AjiPure®，无麸质，1 磅（454 克）",
+            "brandName": "California Gold Nutrition",
+            "brandCode": "CGN",
+            "partNumber": "CGN-01060",
+            "listPrice": 187.34,
+            "priceRawAmount": 187.34,
+            "adjustedTotal": 187.34,
+            "available": true,
+            "qual": false,
+            "discounts": []
+          }
+        ]
+      }
+    }
+  ],
+  "catalogMetas": {
+    "DRB7Q4": {
+      "title": "Doctor's Best 30% 优惠",
+      "desc": "30% 折扣"
+    },
+    "DRBERG15": {
+      "title": "15% 折扣",
+      "desc": "Dr. Berg 15%"
+    },
+    "GOLD100": {
+      "title": "满 670 享 10%",
+      "desc": ""
+    },
+    "GOLD120": {
+      "title": "满 800 享 10%",
+      "desc": ""
+    },
+    "GCCAPP": {
+      "title": "App 专享 25%",
+      "desc": "25% off orders over $40"
+    },
+    "25GHASSAN": {
+      "title": "25% off orders over $50",
+      "desc": ""
+    },
+    "HAYLEY25": {
+      "title": "25% 优惠",
+      "desc": ""
+    },
+    "END20": {
+      "title": "20% off",
+      "desc": ""
+    }
+  }
+}

@@ -473,7 +473,7 @@ test('缓存 v3：一次性清理并隔离旧 v2 键，绝不回放 v2；cmPrune
 });
 
 // =====================================================================
-// 6. 红队解析器复现：英文固定额门槛、全角逗号多档顺序、conditionals 入 profiles
+// 6. 红队解析器复现：英文固定额门槛、全角逗号多档顺序、未过门槛券不入可用 profiles
 // =====================================================================
 test('解析器红队复现：off orders over 门槛非 0；中文全角逗号两档/三档顺序不错配', async () => {
   const { api } = createCombinedSandbox({});
@@ -517,15 +517,14 @@ test('解析器红队复现：off orders over 门槛非 0；中文全角逗号�
     assert.strictEqual(m.profiles[0].threshold, 150, '英文 off orders over 门槛解析为 150 而非 0');
   } finally { st.optimizer.catalogMetas = {}; }
 
-  // conditionals：未达门槛但可达的纯门槛码进入 model.profiles 且求解器可用
+  // 条件码规则修正：未通过实测的券不进入 model.profiles 可用候选池（拆单不会降低门槛，品牌范围也未知）
   const condBase = { currencyCode: 'CNY', country: 'CN', subTotal: 500, adjustedSubTotal: 580, freeShippingMin: 288, lineItems: [{ productId: 1, quantity: 1, adjustedTotal: 580, listPrice: 580, discounts: [] }] };
   const pNull = { code: 'X15', ok: true, status: 200, applied: { validApplied: false, rawAmount: 0 }, cart: { subTotal: null, lineItems: [], invalidPromoCodeMessage: '再买 ¥50.00 即可解锁 15%' } };
   const mc = api.buildModelFromProbes(condBase, [pNull], { taxFreeMax: 384, freeShippingMin: 288, shippingFee: 20 });
-  const cp = mc.profiles.find((p) => p.isConditional);
-  assert.ok(cp, 'conditionals 码已折算为 profile 参与求解候选');
-  const evc = api.evaluateOrder([1], mc, [cp]);
-  assert.notStrictEqual(evc.feasible, false, '条件 profile 在 solver 评估中可行');
-  assert.ok(evc.codeSavings > 0, '条件 profile 折出真实减免');
+  assert.strictEqual(mc.profiles.length, 0, '未过门槛券绝不进入可用 profiles 参与拆单');
+  assert.ok(mc.invalid.some((x) => x.code === 'X15'), '未过门槛券进入不可用列表');
+  const evBase = api.evaluateOrder([1], mc, []);
+  assert.strictEqual(evBase.pctUsed || 0, 0, '无实测可用券时订单不使用任何折扣码');
 });
 
 // =====================================================================

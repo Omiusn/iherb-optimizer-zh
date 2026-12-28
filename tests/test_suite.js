@@ -809,8 +809,8 @@ test('audit hardening: tier parsing, cap/fixed-amount, code attribution, region 
   };
   const pNull = { code: 'X15', ok: true, status: 200, applied: { validApplied: false, rawAmount: 0 }, cart: { subTotal: null, lineItems: [], invalidPromoCodeMessage: '再买 ¥50.00 即可解锁 15%' } };
   m = api.buildModelFromProbes(baseCart, [pNull], { taxFreeMax: 384, freeShippingMin: 288, shippingFee: 20 });
-  const condProf = m.profiles.find((p) => p.isConditional && Array.isArray(p.tiers) && p.tiers.some((x) => x.min === 550 && x.pct === 15));
-  assert.ok(condProf, '纯门槛短差码折算为可求解的 isConditional profile（门槛 550 / 15%）');
+  assert.strictEqual(m.profiles.length, 0, '未过门槛券不得折算为可用 profile 进入拆单候选池');
+  assert.ok(m.invalid.some((x) => x.code === 'X15'), '未过门槛券归入不可用列表');
   st.optimizer.catalogMetas = {};
   st.currencyCode = prevCur;
 });

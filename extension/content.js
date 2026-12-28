@@ -3299,6 +3299,7 @@
         else if (codeMismatch) reason = `接口返回的已应用优惠码为 ${primaryAppliedCode}，与检测码 ${codeNorm} 不一致`;
         else if (probe.applied && probe.applied.validApplied && !(Number(probe.applied.rawAmount) > 0)) reason = '当前购物车没有可优惠的商品';
         else if (od && od.message) reason = String(od.message).replace(/<[^>]+>/g, '');
+        else if (cart && cart.invalidPromoCodeMessage) reason = String(cart.invalidPromoCodeMessage).replace(/<[^>]+>/g, '');
         else if (!probe.ok && (probe.status === 0 || probe.status === 429 || probe.status === 503)) reason = '接口限流或网络异常，未完成检测（点“重新优化”可重试）';
         else if (!probe.ok && probe.reason) reason = String(probe.reason).replace(/<[^>]+>/g, '');
         else if (cd0 && cd0.eligibleMessage) reason = String(cd0.eligibleMessage).replace(/<[^>]+>/g, '');
@@ -3307,39 +3308,18 @@
         const pctVal = parsePercentText(messages)
           || (cd0 && Number(cd0.discountValueType) === 0 && Number(cd0.discountValue) > 0 ? Number(cd0.discountValue) : null)
           || parsePercentText(reason);
-        const isThresholdOnly = tiers.length > 0 && !(probe.applied && probe.applied.validApplied) && /满|加入|条件|尚未满足|解锁|от\s|over/i.test(`${messages} ${reason}`);
-        const canModelConditional = isThresholdOnly && tiers.length > 0 && tiers.every((t) => Number(t.pct) > 0 && Number(t.pct) <= 95)
-          && !unknownTierThreshold && items.some((it) => !it.isSpecial);
-        if (canModelConditional) {
-          const firstMin = Math.min(...tiers.map((t) => Number(t.min)));
-          const topPct = Number(tiers[tiers.length - 1].pct);
-          const elig = items.map((it) => !it.isSpecial);
-          model.profiles.push({
-            code,
-            unitPrice: items.map((it, i) => (elig[i] ? it.listUnit * (1 - topPct / 100) : it.baseUnit)),
-            eligible: elig,
-            threshold: firstMin,
-            discount: 0,
-            totalBase: moneyRound(items.reduce((s, it) => s + it.baseUnit * it.qty, 0)),
-            totalWith: moneyRound(items.reduce((s, it) => s + it.baseUnit * it.qty, 0) * (1 - topPct / 100)),
-            totalDiscount: 0,
-            tiers,
-            rateModel: true,
-            appliedPct: topPct,
-            pct: tiers[0].pct,
-            discountBase: 'list',
-            fixedOff: 0,
-            capAmount: 0,
-            firstOrderOnly: parseFirstOrderOnly(metaText),
-            maxUses: parseMaxUsesFromText(metaText),
-            isConditional: true,
-            summary: '凑门槛可达（当前整单未达门槛，按分档规则参与拆单）',
-            meta,
-          });
-          model.conditionals.push({ code, threshold: firstMin, pct: pctVal, tiers, reason: reason.slice(0, 86) });
-        } else {
-          model.invalid.push({ code, reason: reason.slice(0, 86), threshold: tiers.length ? tiers[0].min : 0, pct: pctVal, tiers, meta });
-          if (isThresholdOnly) model.conditionals.push({ code, threshold: tiers[0].min, pct: pctVal, tiers, reason: reason.slice(0, 86) });
+        // 严格规则：只有接口实测 validApplied=true 且实减 > 0 且码名一致的券才进入 model.profiles。
+        // 实测失败的券（品牌/商品不适用、地区或设备限制、门槛未满足）一律归入 model.invalid：
+        // 1) iHerb 对失败券常在 cartDiscount 附带通用 eligibleMessage「您尚未满足促销条件」，不能据此当作仅差门槛；
+        // 2) 门槛按子订单小计判定，当前完整购物车实测未过门槛时，拆单只会减小每单小计，子单绝不可能过门槛；
+        // 3) 未通过实测的券真实适用品牌/商品范围未知，绝不能把全部非特价商品标为 eligible 按面值百分比外推。
+        // model.conditionals 仅保留纯门槛短差元数据供调试参考，绝不放进 model.profiles 参与求解或标绿。
+        model.invalid.push({ code, reason: reason.slice(0, 86), threshold: tiers.length ? tiers[0].min : 0, pct: pctVal, tiers, meta });
+        const reasonPlain = String(reason || '');
+        const isThresholdShortfallOnly = /(?:加入|再买|还差|只差)\s*(?:US\$|HK\$|USD|CNY|RMB|[$¥￥€£])?\s*\d/i.test(reasonPlain)
+          || /(?:满|最低消费|minimum)\s*\d|(?:orders?\s+over|order\s+of)\s*\d/i.test(reasonPlain);
+        if (isThresholdShortfallOnly && tiers.length > 0) {
+          model.conditionals.push({ code, threshold: tiers[0].min, pct: pctVal, tiers, reason: reasonPlain.slice(0, 86) });
         }
       }
     }
@@ -6151,7 +6131,7 @@ input {
         const skipNote = skipped.length > 0 ? `；另有 ${skipped.length} 个码按地区说明仅限其它国家/地区（选「全区全部」可测）` : '';
         const srcNote = `优惠码来源：iHerb 活动页 ${src.offers || 0} 个 + beeherb.ru ${src.beeherb || 0} 个${src.bundled ? '（内置快照）' : ''}；本次统计 ${tested} 个码`;
         body += `
-          <p class="cm-opt-summary">当前方案基于 ${tested} 个优惠码探针：<strong>${model.profiles.length}</strong> 个可用，${(model.invalid || []).length} 个不可用（悬停查看原因）${esc(skipNote)}</p>
+          <p class="cm-opt-summary">当前方案基于 ${tested} 个优惠码探针：<strong>${model.profiles.length}</strong> 个实测可用，${(model.invalid || []).length} 个不可用（悬停查看原因）${esc(skipNote)}</p>
           <p class="cm-opt-note">${esc(srcNote)}</p>
           <div class="cm-code-chips">${validChips || '<span class="cm-opt-note">暂无可用优惠码</span>'}${invalidChips}</div>`;
       } else if (opt.status !== 'idle') {

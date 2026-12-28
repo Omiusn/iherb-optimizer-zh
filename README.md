@@ -1,6 +1,6 @@
 # iHerb 智能拆单助手
 
-[![版本](https://img.shields.io/badge/版本-2.8.1-2563eb)](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)
+[![版本](https://img.shields.io/badge/版本-2.8.2-2563eb)](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-4f46e5)](https://developer.chrome.com/docs/extensions/mv3)
 [![浏览器](https://img.shields.io/badge/Chrome%20%2F%20Edge-111%2B-0ea5e9)](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-16a34a)](LICENSE)
@@ -21,6 +21,7 @@
 - **手动触发，不再干等**：打开面板或刷新页面只读取本地缓存，不自动试码、不自动拆单。「智能匹配」只补测没测过、已过期或上次请求异常的码；「强制重测所选范围」才会重新实测全部候选码。实测过程中可随时取消，插件会自动恢复你原来的优惠码。
 - **中国区 / 全区范围可选**：默认「中国区相关优惠码」（约 30 个），也可切换为「全区全部优惠码」（约 60 个）；切换下拉框本身不会发起试码请求。支持手动添加自己的优惠码，添加后不会自动实测。
 - **拆单与优惠码联合计算**：同时考虑每单免税额度、券前满免邮、运费、每单适用的优惠码、首单码共享名额、单码可用次数上限，以及满额多档、固定立减和封顶券，寻找总实付更低的组合，而不是先把单拆死再配券。
+- **可用性只认接口实测**：只有当前购物车经 iHerb 接口实测通过的优惠码才标绿并参与拆单；品牌或商品不适用、仅限特定设备、送货地区不符、当前整单未达门槛的码一律标灰并注明原因，不按说明文案把失败券折算成「可用」。
 - **本地缓存跨刷新复用**：试码结果按商品、数量、勾选状态与券前价格等生成指纹保存在浏览器本地（默认有效期 45 分钟，可调整）。刷新后若条件未变，直接从本地离线重算方案，不发试码请求。
 - **保守准确的运费与免邮口径**：标准免邮门槛优先取购物车接口返回值，未达免邮时的运费参考接口实测运费校准。部分低门槛活动免邮只针对特定商品、接口又不提供完整名单，因此默认不做“全品牌通用”的猜测，避免显示免邮却在结算时收运费。
 - **安全应用拆分与恢复**：一键把当前不结算的商品暂存到 iHerb 官方「稍后购买」并应用对应优惠码；结算后回到购物车可一键把剩余商品按原数量移回。应用前会核对商品和价格是否变化；若试码或恢复中途异常中断，下次打开页面会优先帮你恢复原优惠码。
@@ -36,7 +37,7 @@
 
 ### 新用户安装
 
-1. 前往 [Releases 最新版页面](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)，下载 Assets 中的 **`iherb_optimizer_zh_2.8.1.zip`**（不要下载 `Source code` 源码压缩包）。
+1. 前往 [Releases 最新版页面](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)，下载 Assets 中的 **`iherb_optimizer_zh_2.8.2.zip`**（不要下载 `Source code` 源码压缩包）。
 2. 解压到本地文件夹。解压后的目录里应当直接看到 `manifest.json`。
 3. Chrome 打开 `chrome://extensions`，Edge 打开 `edge://extensions`：
    - 开启右上角「开发者模式」；
