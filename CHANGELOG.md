@@ -2,6 +2,27 @@
 
 本文档记录 iHerb 智能拆单助手各版本的主要变化。打包下载请前往 [GitHub Releases](https://github.com/Omiusn/iherb-optimizer-zh/releases)。
 
+## [2.8.4] - 2026-12-28
+
+### 修复：国区出现接近 60 个码/探针（原来约 30 多个）的根因与连带范围隔离问题
+
+- **根因 1（多语地区预过滤漏匹配）**：v2.8.3 放宽地区预过滤时只测了英文/`США` 用例，俄文正则在 `для` 后漏掉了真实卡片大量使用的二格国家名（`Украины`、`Великобритании`、`Франции`、`Швейцарии`、`Польши`、`Японии`、`Южной Кореи` 等）与裸「`для 国家1, 国家2`」枚举，导致内置目录 59 个码只跳过 5 个、放行 54 个；真实 CN 访客隔离 Edge 实测国区预跳过仅 5 个、实测探针 56 个（绿标 4、灰标 52），几乎与全区 61 个探针持平（绿标同样 4 个）。
+- **根因 2（解析器丢第二 mini + 合并丢 note）**：`parseBeeherbHtml` 只取第一个 `p.mini`，导致实时 17 张卡片的第二个 mini（如地区枚举 `для Великобритании...`）被丢弃；`fetchPromoCatalog` / `rememberCatalogCodes` 去重合并也不完整回填第二来源的 `note`。现在全部 mini 用 ` | ` 合并，去重时同时把双方 `note` 并入 `desc` 与 `note`，`isRegionRestrictedForCN` 字段间用 `' ; '` 分隔防止跨字段粘连误判。
+- **地区规则 v2**：按「① 明确排除中国（含 `кроме Китая`/`China excluded`/`Китай исключён`/`不适用于中国大陆` 等倒装）→ ② 正面含中国（`Китая`/`中国`）保护保留 → ③ 具名非中国地区锁定与裸地区枚举（不含中国）跳过 → ④ 其余一律送接口实测」判定。仅新客、仅 App、满额、限次、品牌、`для 34 стран`/`избранных стран`/`worldwide` 等含糊多国文案、排除第三国（`не работает для Израиля`）均不误跳。104 条多语语料与 63 张内置/实时卡片逐张人工核对 0 误判；国区候选回到二三十个量级（实时模拟 26 个），全区保留约 60 多个（63 个）。
+- **豁免与临时促销隔离**：`custom`（自定义码）、`current`（当前车原码）、`builtin`（中国内置码）、`offers`（官方活动页码）、`page`（页面 pcode）通过 `pinned`/`sources` 豁免地区预过滤；`autoPromoCode`/`promoProgressBar` 只随当次购物车上下文进入候选（`source:'api'`），不再写入全局 `catalogMetas`，避免换车或跑普通购物车后残留旧促销码。
+
+### 修复：缓存回放、partial 与范围切换的状态一致性
+
+- **缓存 schema 4 → 5**：使 v2.8.3 用旧宽松口径写下的 `cmv3:cn:...`（50+ 探针）条目自动失效，升级后首次实测按新国区口径跑一遍；之后正常复用。
+- **回放/快捷路径白名单裁剪**：`cmDiffProbes` 增加反向差集 `extra`；`restoreCachedEntryToOptimizer` 按当前候选白名单裁剪探针（不再整包 `Object.values(entry.probes)`），全缓存快捷路径与离线回放只把当前候选载入 `opt.probes`/`model`/`opt.codes`，`opt.skippedCodes` 与 `fullCatalogCount` 对齐当前范围；补 `shippingMethodFree`、`qualUnitPrice` 剪枝保留字段。
+- **partial 结果持久化与防误用**：`cmBuildEntry` 持久化 `partial`/`canceledNote`；取消中途返回时把旧 `plan/model` 标 `dirty`，回放 partial 或覆盖不全的缓存时恢复 `partial`/`dirty`/提示文案并禁用「应用」按钮（`applySplit` 双闸门拦截），补测齐全后自动恢复完整状态；面板汇总明确写「已实测 N 个候选码：X 个实测可用（绿标），Y 个当前车不可用（灰标）」，不可用灰标默认折叠在「展开查看」中，不再让几十个灰标与绿标混排造成「几十个可用」的观感。
+- **范围切换统一入口 `applyScopeSelection`**：面板下拉与弹窗 `set-opt-scope` 消息共用同一逻辑——先同步清空上一范围的 `model`/`plan`/`probes`/`baseline`（`modelScope` 跟踪结果所属范围），再尝试回放新范围缓存；无新范围缓存时不混显旧范围结果，`cacheInfo.scope` 与当前范围一致；实测运行中拒绝 `set-opt-scope` 切换并回执错误。
+
+### 验证
+
+- 新增 `tests/test_v284_scope_region.js`（13 组自包含回归测试，接入 `scripts/test.sh`），全套 11 个离线测试文件通过。
+- `optimizer-core/src/lib.rs` 未改动，协议保持 v4 兼容；`Cargo.toml`/`Cargo.lock` 版本同步 2.8.4，`wasm32-unknown-unknown` release 两次干净构建与仓库内 `optimizer_core.wasm` SHA256 一致。
+
 ## [2.8.3] - 2026-12-28
 
 当前最新版本。针对优惠码「明明不能用却显示可用」「明明能用却被漏掉」「拆单方案没用甚至应用后把原优惠弄丢」三类问题做真实接口受控实验与全链路修复。

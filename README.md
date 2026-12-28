@@ -1,6 +1,6 @@
 # iHerb 智能拆单助手
 
-[![版本](https://img.shields.io/badge/版本-2.8.3-2563eb)](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)
+[![版本](https://img.shields.io/badge/版本-2.8.4-2563eb)](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-4f46e5)](https://developer.chrome.com/docs/extensions/mv3)
 [![浏览器](https://img.shields.io/badge/Chrome%20%2F%20Edge-111%2B-0ea5e9)](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-16a34a)](LICENSE)
@@ -19,7 +19,7 @@
 ## 主要特点
 
 - **手动触发，不再干等**：打开面板或刷新页面只读取本地缓存，不自动试码、不自动拆单。「智能匹配」只补测没测过、已过期或上次请求异常的码；「强制重测所选范围」才会重新实测全部候选码。实测过程中可随时取消，插件会自动恢复你原来的优惠码。
-- **中国区 / 全区范围可选**：默认「中国区相关优惠码」（约 30 个），也可切换为「全区全部优惠码」（约 60 个）；切换下拉框本身不会发起试码请求。支持手动添加自己的优惠码，添加后不会自动实测。
+- **中国区 / 全区范围清晰隔离**：默认「中国区相关优惠码」（只剔除明确仅限海外国家/地区或明确排除中国的目录码，保留中国活动码、通用码、仅新客/App 码、页面码、自定义码与当前车原码；实测数量随目录动态变化，当前实时目录下约二三十个），也可切换为「全区全部优惠码」（不做地区预过滤，含海外专属码，当前实时目录下约 60 多个）。切换下拉框或弹窗范围本身不会发起试码请求；切换时立即隔离上一范围的探针/模型/方案并尝试回放本范围缓存。支持手动添加自己的优惠码，添加后不会自动实测。
 - **拆单与优惠码联合计算 + 承运上限约束**：同时考虑每单免税额度、券前满免邮、运费、每单适用的优惠码、首单码共享名额、单码可用次数上限，以及满额多档、固定立减和封顶券。自动读取承运商单包重量/金额上限（如 9.07kg），避免拆出超重无法发货的包裹。方案保底不比整单最优更差，整单已最省时直接给「无需拆单」方案。
 - **可用性只认真实优惠**：券既要经 iHerb 接口实测通过，还要相对无券购物车有真实收益（商品行确实降价或确实省了运费）才标绿；把原有特价换贴到券名下但实付未少的伪生效券、品牌/商品不适用券、当前整单未达门槛券一律标灰并给出接口原因。「仅限新客/仅限 App」等不会误当海外地区码跳过实测。
 - **本地缓存跨刷新复用**：试码结果按商品、数量、勾选状态与券前价格等生成指纹保存在浏览器本地（默认有效期 45 分钟，可调整）。刷新后若条件未变，直接从本地离线重算方案，不发试码请求。
@@ -37,7 +37,7 @@
 
 ### 新用户安装
 
-1. 前往 [Releases 最新版页面](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)，下载 Assets 中的 **`iherb_optimizer_zh_2.8.3.zip`**（不要下载 `Source code` 源码压缩包）。
+1. 前往 [Releases 最新版页面](https://github.com/Omiusn/iherb-optimizer-zh/releases/latest)，下载 Assets 中的 **`iherb_optimizer_zh_2.8.4.zip`**（不要下载 `Source code` 源码压缩包）。
 2. 解压到本地文件夹。解压后的目录里应当直接看到 `manifest.json`。
 3. Chrome 打开 `chrome://extensions`，Edge 打开 `edge://extensions`：
    - 开启右上角「开发者模式」；
@@ -144,7 +144,7 @@
 git clone https://github.com/Omiusn/iherb-optimizer-zh.git
 cd iherb-optimizer-zh
 
-# 运行全部离线测试（共 10 组测试文件）
+# 运行全部离线测试（共 11 组测试文件）
 bash scripts/test.sh
 
 # 修改 optimizer-core/src/lib.rs 后重新编译 WASM 到 extension/

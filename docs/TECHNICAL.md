@@ -128,9 +128,11 @@ WASM 调用全部串行化，解码后的结果在下次求解前已拷贝为独
 ### 试码缓存（v3）
 
 - 存储位置：`chrome.storage.local` 中的 `cart_maker.probeCache.v3`（结构包含 `entries` 映射，键前缀 `cmv3:`）。v2.8.1 启动与缓存读写时通过并发去重的清理任务删除旧 `cart_maker.probeCache.v2` 键，不回放旧口径数据。
+- 缓存结构版本：`schemaVersion = 5`（v2.8.4 升版，旧 schema 4 的国区宽松口径条目直接失效）；`cmDiffProbes` 同时计算 `reuse/missing/expired/extra`（反向差集），回放与快捷路径按当前范围候选白名单裁剪探针，绝不把 `entry.probes` 中超出白名单的码载入模型。
 - 容量与有效期：默认 TTL 45 分钟（可选 15/30/45/60/120 分钟），最多保留 20 个条目（LRU 淘汰 + 8MB 软字节预算）。
 - 缓存键组成：实测范围（`cn`/`all`）、国家、币种与购物车指纹。指纹由商品 `pid`、数量、券前单价/调整后基数与 `selected` 勾选状态构成，忽略 type 50 手工券减免。
 - 复用新鲜度：除条目未过期外，还要求基线匹配；状态码为 `0`、`429`、`503` 或网络异常的探针结果视为不新鲜，下次智能匹配只对这些差集码补测（429/503 重试有冷却轮次上限）。
+- 国区候选预过滤（规则版本 2，`REGION_FILTER_RULE_VERSION = 2`）：`isRegionRestrictedForCN` 先判排除中国、再判含中国保护，再判俄文各格具名锁定/裸地区枚举（不含中国）与英/中地区锁定；`parseBeeherbHtml` 合并全部 `p.mini`；`custom`/`current`/`builtin`/`offers`/`page` 来源豁免预过滤，`autoPromoCode`/`promoProgressBar` 不写入全局 `catalogMetas`。范围切换经 `applyScopeSelection` 同步清空旧范围 `model`/`plan`/`probes` 再异步回放；`partial` 结果持久化并在回放后标 `dirty` 禁止直接应用，补测齐全后自愈合。
 - 纯离线回放：缓存全新鲜且基线一致时，在读取 marker 和调用 `removeCoupon` **之前**走快捷路径，直接读取本地购物车与缓存探针重算方案，保证 0 次试码、0 次清券、不写临时 marker。回放时模型设置读取当前最新 `state.settings` 而非缓存内旧阈值快照。
 - 压缩白名单：写缓存时保留 `discounts`、`lineItems`（含行级 `type/value/valueType`）、`shippingTotalDecimal`、`freeShippingThreshold`、`selected`、`duty`、顶层 `title`/`brandName`/`partNumber` 等重算与展示必需字段，保证离线回放与现场重算一致。
 
@@ -152,7 +154,7 @@ WASM 调用全部串行化，解码后的结果在下次求解前已拷贝为独
 
 ## 8. 测试与验证体系
 
-运行 `bash scripts/test.sh` 依次执行 8 个测试文件（Node.js 20+）：
+运行 `bash scripts/test.sh` 依次执行 11 个测试文件（Node.js 20+）：
 
 | 文件 | 覆盖内容 |
 | --- | --- |
@@ -163,6 +165,9 @@ WASM 调用全部串行化，解码后的结果在下次求解前已拷贝为独
 | `tests/test_wasm.js` | 40 组随机精确 DP Rust WASM 与 JS 一致性、大购物车性能上界、协议与加固（深度/NaN/非中国区拒绝/步数截断）、桥接与后台加载 |
 | `tests/test_manual_exact.js` | 手动触发与差集复用、跨 VM 沙箱持久缓存回放（模拟刷新内存清空）、取消恢复原码、15 个限次码约束与暴力对拍 |
 | `tests/test_oracle_v28.js` | 60 组含固定减/封顶/限次/首单/特价随机模型 WASM `exact: true` 对独立暴力最优（差 < 0.005，实际 0 差）、字节级确定性 |
+| `tests/test_v282_coupon_eligibility.js` | 券可用性严格判定、品牌/门槛文案与条件券隔离回归 |
+| `tests/test_v283_audit_fixes.js` | 特价换贴零实减、券助免邮、逐行 min 计价、承运上限、拆单保底与应用回滚事务 |
+| `tests/test_v284_scope_region.js` | 多语地区过滤（俄文二格/裸枚举/排除中国倒装）、全 mini 解析、来源豁免、schema 5、白名单裁剪、partial 持久化与 scope 切换隔离 |
 | `tests/test_v281_regression.js` | 13 组 v2.8.1 回归：基于 `tests/fixtures/` 7 份真实脱敏接口样本的 58903 运费口径、未勾选过滤、协议 v3 严格解析与 `qualUnitPrice`、缓存 v3 清理与剪枝字段保留、rewards 恢复、并发乱序/防重入/pending 二次核验等 |
 
 测试中的 `tests/fixtures/` 存放真实中国区接口响应的脱敏样本（`cartId` 等标识已替换为占位字符串），只用于离线测试，**不会**打包进扩展 zip。此外维护过程中在 Edge 有头模式进行了扩展加载端到端验证（面板节点引用稳定性、缓存 0 试码回放、取消恢复、弹窗防重入与 58903 样本运费展示）。

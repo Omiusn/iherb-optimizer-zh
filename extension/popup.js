@@ -171,7 +171,11 @@
     scopeSelect.addEventListener('change', async () => {
       try {
         const tab = await getActiveTab();
-        await sendToTab(tab.id, { type: 'set-opt-scope', scope: scopeSelect.value === 'all' ? 'all' : 'cn' });
+        const res = await sendToTab(tab.id, { type: 'set-opt-scope', scope: scopeSelect.value === 'all' ? 'all' : 'cn' });
+        if (res && res.ok === false && res.scope && scopeSelect) {
+          scopeSelect.value = res.scope === 'all' ? 'all' : 'cn';
+          setStatus(res.error || '实测进行中不可切换范围。', 'error');
+        }
       } catch {}
     });
   }

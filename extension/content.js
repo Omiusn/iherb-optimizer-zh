@@ -757,6 +757,7 @@
       probes: [],
       catalogMetas: {},
       model: null,
+      modelScope: null,
       plan: null,
       single: null,
       testedSig: '',
@@ -1096,8 +1097,14 @@
     if ((state.applying && state.applying.status === 'pending') || state.restoring) return;
     const opt = state.optimizer;
     if (opt.status === 'running') return;
-    if (opt.dirty) {
-      state.applying = { cartIdx: orderIdx, status: 'error', error: '购物车商品或价格已变化，当前方案已过期标灰不可应用，请先重新匹配。' };
+    if (opt.dirty || opt.partial) {
+      state.applying = {
+        cartIdx: orderIdx,
+        status: 'error',
+        error: opt.partial
+          ? '当前只是部分实测结果（未覆盖所选范围全部候选码），为避免漏掉更优券不可直接自动应用，请先点「智能匹配」补测完整范围。'
+          : '购物车商品或价格已变化，当前方案已过期标灰不可应用，请先重新匹配。',
+      };
       renderUI();
       return;
     }
@@ -1352,7 +1359,10 @@
       opt.initialCart = null;
       opt.plan = null;
       opt.model = null;
+      opt.modelScope = null;
       opt.single = null;
+      opt.partial = false;
+      opt.canceledNote = '';
       opt.testedSig = '';
       opt.dirty = false;
       renderUI();
@@ -1493,8 +1503,10 @@
         const ps = Array.from(card.querySelectorAll('p.p'))
           .map((p) => (p.textContent || '').replace(/\s+/g, ' ').trim())
           .filter(Boolean);
-        const mini = card.querySelector('p.mini');
-        const note = mini ? (mini.textContent || '').replace(/\s+/g, ' ').trim() : '';
+        const minis = Array.from(card.querySelectorAll('p.mini'))
+          .map((m) => (m.textContent || '').replace(/\s+/g, ' ').trim())
+          .filter(Boolean);
+        const note = Array.from(new Set(minis)).join(' | ');
         const desc = ps.filter((t) => t !== note).join(' | ').slice(0, 260);
         const labelEl = card.querySelector('.label');
         const label = labelEl ? (labelEl.textContent || '').trim() : '';
@@ -1529,11 +1541,15 @@
       for (const t of [prev.desc, item.desc, prev.note, item.note]) {
         if (t && !descs.some((x) => x === t || x.includes(t))) descs.push(t);
       }
+      const notes = [];
+      for (const t of [prev.note, item.note]) {
+        if (t && !notes.some((x) => x === t || x.includes(t))) notes.push(t);
+      }
       state.optimizer.catalogMetas[code] = {
         code,
         title: titles.join(' ; ').slice(0, 300),
-        desc: descs.join(' ; ').slice(0, 480),
-        note: prev.note || item.note || '',
+        desc: descs.join(' ; ').slice(0, 600),
+        note: notes.join(' | ').slice(0, 260),
         link: prev.link || item.link || '',
         expiry: prev.expiry || item.expiry || '',
         label: prev.label || item.label || '',
@@ -1542,14 +1558,7 @@
     }
   }
 
-  function rememberAutoPromo(p) {
-    if (!p || !p.code) return;
-    const code = String(p.code).trim().toUpperCase();
-    if (!/^[A-Z0-9]{3,20}$/.test(code)) return;
-    const meta = state.optimizer.catalogMetas[code] || { code };
-    if (!meta.desc && p.message) meta.desc = String(p.message).replace(/<[^>]+>/g, ' ').slice(0, 220);
-    state.optimizer.catalogMetas[code] = meta;
-  }
+  // 自动促销/进度条码只随当次 cart 上下文进入候选，不写入全局 catalogMetas，避免污染后续普通购物车候选池。
 
   async function bgFetchText(url, marker) {
     try {
@@ -1641,9 +1650,12 @@
         map.set(c, { ...item, code: c });
       } else {
         const descs = [];
-        for (const t of [prev.desc, item.desc]) if (t && !descs.some((x) => x === t || x.includes(t))) descs.push(t);
-        prev.desc = descs.join(' ; ').slice(0, 420);
-        if (!prev.note && item.note) prev.note = item.note;
+        for (const t of [prev.desc, item.desc, prev.note, item.note]) if (t && !descs.some((x) => x === t || x.includes(t))) descs.push(t);
+        prev.desc = descs.join(' ; ').slice(0, 600);
+        const notes = [];
+        for (const n of [prev.note, item.note]) if (n && !notes.some((x) => x === n || x.includes(n))) notes.push(n);
+        prev.note = notes.join(' | ').slice(0, 260);
+        if (!prev.title && item.title) prev.title = item.title;
         if (!prev.link && item.link) prev.link = item.link;
         if (!prev.expiry && item.expiry) prev.expiry = item.expiry;
       }
@@ -1696,23 +1708,101 @@
     return out;
   }
 
-  // 中国区预过滤：根据 beeherb 卡片里的适用地区说明，跳过明确仅限其它国家/地区的码（最终仍以接口实测为准）
+  // 中国区预过滤（规则版本 2）：只跳过「明确排除中国」或「具名非中国地区锁定/地区枚举不含中国」的码；
+  // 新客、App、满额、限次、品牌、含糊多国/精选国家一律保留送接口实测。
+  // 同时支持俄文各格词干（Украины/Великобритании/Франции/Японии/Южной Кореи 等）、裸 «для 国家枚举»、英中地区锁定与 China excluded/Китай除外。
+  const REGION_FILTER_RULE_VERSION = 2;
+  const CN_REGION_STEM_RE = /(?:кита|china|中国|中国大陆|内地)/iu;
+  const EXCLUDE_CN_RE = new RegExp([
+    '(?:кроме|не\\s+для|не\\s+работает\\s+(?:в|для)?|исключая|за\\s+пределами)\\s*(?:mainland\\s*)?кита',
+    '(?:excluding|except|exclusive\\s+of|not\\s+(?:available|valid|work(?:s)?|eligible)\\s+in)\\s+(?:mainland\\s*)?china',
+    'china\\s+excluded',
+    '(?:不含|不支持|不可用(?:于)?|不适用于|除外|排除)\\s*(?:中国大陆|中国)',
+    '(?:中国大陆|中国)\\s*(?:除外|不含|不支持|不可用|不适用)',
+    'кита[а-яё]*\\s*(?:除外|исключ[её]н[аы]?|исключения)',
+  ].join('|'), 'iu');
+  const NON_CN_REGION_STEMS_RU = [
+    'казахстан', 'украин', 'великобритани', 'британи', 'англи', 'франци', 'швейцари', 'польш',
+    'япон', 'коре', 'беларус', 'росси', 'саудовск', 'арави', 'оаэ', 'эмират', 'катар', 'бахрейн',
+    'кувейт', 'оман', 'йемен', 'марокк', 'кипр', 'иордан', 'алжир', 'египет', 'тунис', 'норвег',
+    'герман', 'итали', 'испани', 'европ', 'евросоюз', 'штат', 'америк', 'сша', 'гонконг', 'макао',
+    'тайван', 'малайз', 'филиппин', 'сингапур', 'таиланд', 'израил', 'канад', 'австрали', 'зеланди',
+    'бразил', 'мексик', 'турци', 'индонези', 'вьетнам', 'аргентин', 'чили', 'колумби', 'перу',
+    'австри', 'бельги', 'нидерланд', 'голланди', 'швец', 'дани', 'финлянд', 'ирланди', 'португал',
+    'греци', 'венгри', 'румыни', 'серби', 'хорват', 'болгари', 'азербайджан', 'грузи', 'армени',
+    'молдов', 'молдав', 'узбекистан', 'кыргызстан', 'киргиз', 'таджикистан', 'туркменистан',
+  ];
+  const NON_CN_REGION_EN = [
+    'us', 'usa', 'u\\.s\\.', 'united states', 'uk', 'u\\.k\\.', 'united kingdom', 'britain',
+    'canada', 'australia', 'new zealand', 'singapore', 'malaysia', 'thailand', 'japan', 'korea',
+    'south korea', 'europe', 'european union', 'eu', 'germany', 'france', 'italy', 'spain',
+    'russia', 'poland', 'switzerland', 'norway', 'sweden', 'netherlands', 'belgium', 'austria',
+    'ireland', 'portugal', 'denmark', 'finland', 'greece', 'turkey', 'uae', 'united arab emirates',
+    'saudi arabia', 'qatar', 'kuwait', 'oman', 'bahrain', 'israel', 'hong kong', 'taiwan', 'macao',
+    'macau', 'india', 'indonesia', 'vietnam', 'philippines', 'brazil', 'mexico',
+  ];
+  const RU_REGION_STEMS_GROUP = NON_CN_REGION_STEMS_RU.join('|');
+  const EN_REGION_CC_GROUP = '(?<![a-z])(?:' + NON_CN_REGION_EN.join('|') + ')(?![a-z])';
+  const RU_STEM_ANY_RE = new RegExp('(?:' + RU_REGION_STEMS_GROUP + ')', 'iu');
+  const RU_SHORT_RF_ANY_RE = /(?<![а-яё])рф(?![а-яё])/iu;
+  const RU_BROAD_RE = /(?:\d{1,3}\s*стран|всех\s+стран|все\s+страны|всему\s+миру|избранн[а-яё]*\s+стран|выбранн[а-яё]*\s+стран|большинств[а-яё]*\s+стран|many\s+countries|most\s+countries|selected\s+countries|worldwide|global)/iu;
+  const RU_LOCK_RE = new RegExp([
+    '(?:только|лишь|исключительно)\\s+(?:для|в|на|по)\\s+(?:' + RU_REGION_STEMS_GROUP + ')',
+    '(?:действует|работает|доступен|доступна|применим)\\s+только\\s+(?:для|в|на)?\\s*(?:' + RU_REGION_STEMS_GROUP + ')',
+    '(?:только\\s+(?:для|в)\\s+|действует\\s+только\\s+(?:для|в)?\\s*)рф(?![а-яё])',
+  ].join('|'), 'iu');
+  const EN_LOCK_RE = new RegExp([
+    EN_REGION_CC_GROUP + '\\s+only\\b',
+    EN_REGION_CC_GROUP + '\\s+exclusive\\b',
+    '(?:only\\s+(?:in|for)|only\\s+available\\s+(?:in|for)|available\\s+only\\s+(?:in|for)|valid\\s+only\\s+(?:in|for)|eligible\\s+only\\s+(?:in|for)|exclusive(?:ly)?\\s+(?:to|for)|restricted\\s+to)\\s+(?:the\\s+)?' + EN_REGION_CC_GROUP,
+  ].join('|'), 'i');
+  const ZH_LOCK_RE = /(?:仅限|仅限于|只限|只适用于|仅适用于|仅开放给)\s*(?:美国|美区|美国本土|英国|欧洲|欧盟|澳洲|澳大利亚|加拿大|日本|韩国|新加坡|马来西亚|俄罗斯|德国|法国|意大利|西班牙|瑞士|波兰|哈萨克斯坦|乌克兰|以色列|土耳其|印度|巴西|墨西哥)|(?:美国|美区|英国|欧洲|欧盟|澳洲|澳大利亚|加拿大|日本|韩国|新加坡|马来西亚|俄罗斯|德国|法国|意大利|西班牙|瑞士|波兰|以色列|土耳其)(?:地区|区域)?(?:专属|专享|限定)/;
+
+  function hasRuBareRegionList(t) {
+    const segments = String(t).split(/[|。;；\n]+/);
+    const bareRe = /(?:^|[^а-яёa-z])(не\s+(?:работает\s+)?)?для\s+([^|。;；]{0,180})/iu;
+    for (const seg of segments) {
+      let m;
+      const re = new RegExp(bareRe.source, 'giu');
+      while ((m = re.exec(seg))) {
+        if (m[1]) continue; // «не работает для Израиля» 是排除第三国而非资格锁定，不误跳
+        const clause = m[2] || '';
+        if (CN_REGION_STEM_RE.test(clause)) continue; // 枚举含中国 → 保留
+        if (RU_BROAD_RE.test(clause)) continue; // «для 34 стран» 含糊多国 → 保留
+        if (/нов[а-яё]*\s+клиент/iu.test(clause)) continue; // 新客语境 → 保留
+        if (RU_STEM_ANY_RE.test(clause) || RU_SHORT_RF_ANY_RE.test(clause)) return true;
+      }
+    }
+    return false;
+  }
+
   function isRegionRestrictedForCN(cand) {
-    const text = [cand && cand.title, cand && cand.desc, cand && cand.note, cand && cand.label].filter(Boolean).join(' ');
+    const text = [cand && cand.title, cand && cand.desc, cand && cand.note, cand && cand.label].filter(Boolean).join(' ; ');
     if (!text) return false;
     const t = String(text);
-    // 明确排除中国（即使同时写了“所有国家”）
-    if (/(?:кроме|не\s+для|не\s+работает\s+(?:в|для)?|исключая)\s*Кита|excluding\s+(?:mainland\s+)?China|except\s+China|not\s+(?:available|valid|work(?:s)?)\s+in\s+China|不含(?:中国|中国大陆)|不支持(?:中国|中国大陆)|不可用(?:于)?中国/i.test(t)) return true;
-    if (/(?:Кита|China|中国)/i.test(t)) return false;
-    // 宽泛的“多国/大多数国家/精选国家”等，不视为仅限它国
-    if (/(?:\d{2,3}\s*стран|всех\s+стран|все\s+страны|всему\s+миру|избранн[а-яё]*\s+стран|большинств[а-яё]*\s+стран|many\s+countries|most\s+countries|selected\s+countries|worldwide|global)/iu.test(t)) return false;
-    // 明确的「仅限其它国家/地区」表述：必须同时命中非中国国家/地区名词，避免把「仅限新客/仅限 App/only valid on orders over」误判跳测
-    const nonCnEn = 'us|usa|u\\.s\\.|united\\s+states|uk|u\\.k\\.|united\\s+kingdom|britain|canada|australia|new\\s+zealand|singapore|malaysia|thailand|japan|korea|europe|european\\s+union|eu|germany|france|italy|spain|russia|poland';
-    const reEn = new RegExp(`(?:\\b(?:${nonCnEn})\\s+only\\b|(?:only\\s+(?:in|for)|only\\s+available\\s+(?:in|for)|available\\s+only\\s+(?:in|for)|valid\\s+only\\s+(?:in|for)|exclusive\\s+to|restricted\\s+to)\\s+(?:the\\s+)?(?:${nonCnEn})\\b)`, 'i');
-    if (reEn.test(t)) return true;
-    if (/(?:仅限|仅限于|只限|只适用于|仅适用于|仅开放给)\s*(?:美国|美区|美国本土|英国|欧洲|欧盟|澳洲|澳大利亚|加拿大|日本|韩国|新加坡|马来西亚|俄罗斯|德国|法国|意大利|西班牙)|(?:美国|美区|英国|欧洲|欧盟|澳洲|加拿大)(?:地区|区域)?(?:专属|专享|限定)/.test(t)) return true;
-    if (/(?:только\s+(?:для|в)\s+(?:россии|рф|сша|штатов|америке|европы|евросоюза|беларуси|казахстана|украине)|действует\s+только\s+(?:для|в)\s+(?:россии|рф|сша|штатов|европы)|работает\s+только\s+(?:в|для)\s+(?:россии|рф|сша|штатов|европы))/iu.test(t)) return true;
+    // S1：明确排除中国优先（即使同句写了 worldwide / всех стран 也跳过）
+    if (EXCLUDE_CN_RE.test(t)) return true;
+    // S2：正面包含中国（如列表含 Китая / 中国大陆也可使用）→ 保留实测
+    if (CN_REGION_STEM_RE.test(t)) return false;
+    // S4：具名非中国地区锁定先于宽限短语（防「42 стран + 英国枚举」被宽限放过）
+    if (RU_LOCK_RE.test(t) || EN_LOCK_RE.test(t) || ZH_LOCK_RE.test(t)) return true;
+    if (hasRuBareRegionList(t)) return true;
+    // 其余（含糊多国、新客、App、满额、限次、品牌或无地区文案）：送接口实测
     return false;
+  }
+
+  // 地区预过滤豁免来源：官方活动页 offers、内置 CN 码、页面 pcode、用户自定义码、当前车原码
+  const CN_SCOPE_REGION_EXEMPT_SOURCES = ['custom', 'current', 'builtin', 'offers', 'page'];
+  function isCnScopeRegionExemptSource(src) {
+    return CN_SCOPE_REGION_EXEMPT_SOURCES.indexOf(String(src || '')) >= 0;
+  }
+  function cmCandidateRegionExempt(cand) {
+    if (!cand || typeof cand !== 'object') return false;
+    if (cand.pinned === true || isCnScopeRegionExemptSource(cand.source)) return true;
+    return Array.isArray(cand.sources) && cand.sources.some(isCnScopeRegionExemptSource);
+  }
+  function cmShouldSkipCandidateForCN(cand) {
+    return !cmCandidateRegionExempt(cand) && isRegionRestrictedForCN(cand);
   }
 
   function collectCandidateCodes(extraCarts) {
@@ -1720,6 +1810,7 @@
     const add = (code, meta) => {
       const c = String(code || '').trim().toUpperCase();
       if (!/^[A-Z0-9]{3,20}$/.test(c)) return;
+      const src = (meta && meta.source) ? String(meta.source) : '';
       if (!map.has(c)) {
         map.set(c, {
           code: c,
@@ -1727,12 +1818,18 @@
           desc: (meta && meta.desc) || '',
           note: (meta && meta.note) || '',
           label: (meta && meta.label) || '',
-          source: (meta && meta.source) || '',
+          source: src,
+          sources: src ? [src] : [],
+          pinned: isCnScopeRegionExemptSource(src),
         });
       } else {
         const cur = map.get(c);
         if (!cur.desc && meta && meta.desc) cur.desc = meta.desc;
         if (!cur.title && meta && meta.title) cur.title = meta.title;
+        if (!cur.note && meta && meta.note) cur.note = meta.note;
+        if (!cur.label && meta && meta.label) cur.label = meta.label;
+        if (src && !cur.sources.includes(src)) cur.sources.push(src);
+        if (isCnScopeRegionExemptSource(src)) cur.pinned = true;
       }
     };
     for (const [code, meta] of Object.entries(state.optimizer.catalogMetas || {})) add(code, meta);
@@ -1745,12 +1842,10 @@
       if (cart.promoCode) add(cart.promoCode, { source: 'current' });
       if (cart.autoPromoCode && cart.autoPromoCode.code) {
         add(cart.autoPromoCode.code, { desc: cart.autoPromoCode.message || '', source: 'api' });
-        rememberAutoPromo(cart.autoPromoCode);
       }
       if (cart.promoProgressBar && cart.promoProgressBar.code) {
         const msg = cart.promoProgressBar.tooltip || cart.promoProgressBar.message || '';
         add(cart.promoProgressBar.code, { desc: msg, source: 'api' });
-        rememberAutoPromo({ code: cart.promoProgressBar.code, message: msg });
       }
     }
     return Array.from(map.values()).slice(0, 500);
@@ -1762,7 +1857,7 @@
   const PROBE_CACHE_KEY = 'cart_maker.probeCache.v3';
   const LEGACY_PROBE_CACHE_KEY = 'cart_maker.probeCache.v2';
   const LEGACY_CACHE_CLEAN_FLAG = 'cart_maker.probeCache.v2.cleanedForV3';
-  const CACHE_SCHEMA_VERSION = 4; // v2.8.3 模型口径升级：旧 schema 3 探针缺真实增量/重量/上限字段，不复用回放
+  const CACHE_SCHEMA_VERSION = 5; // v2.8.4 国区地区口径/候选白名单/partial 语义升级：schema 4 的 50+ 探针旧口径条目不复用
   const DEFAULT_CACHE_TTL_MIN = 45;
   const CACHE_TTL_CHOICES = [15, 30, 45, 60, 120];
   const CACHE_MAX_ENTRIES = 20;
@@ -1866,6 +1961,7 @@
       shippingTotalDecimal: cart.shippingTotalDecimal != null && Number.isFinite(Number(cart.shippingTotalDecimal)) ? Number(cart.shippingTotalDecimal) : null,
       shippingFee: cart.shippingFee != null && Number.isFinite(Number(cart.shippingFee)) ? Number(cart.shippingFee) : null,
       shippingFree: cart.shippingFree === true,
+      shippingMethodFree: cart.shippingMethodFree,
       shippingUnavailable: cart.shippingUnavailable === true,
       shippingLimitReasons: cmTruncate(cart.shippingLimitReasons || '', 300),
       shippingAdditionalText: cmTruncate(cart.shippingAdditionalText || '', 300),
@@ -1886,6 +1982,7 @@
         priceRawAmount: li.priceRawAmount != null ? Number(li.priceRawAmount) || 0 : undefined,
         adjustedTotal: Number(li.adjustedTotal) || 0,
         unitWeightKg: li.unitWeightKg != null && Number.isFinite(Number(li.unitWeightKg)) ? Number(li.unitWeightKg) : null,
+        qualUnitPrice: li.qualUnitPrice != null && Number.isFinite(Number(li.qualUnitPrice)) ? Number(li.qualUnitPrice) : null,
         selected: li.selected !== false,
         available: li.available !== false,
         qual: li.qual === true,
@@ -1924,6 +2021,7 @@
             shippingTotalDecimal: cart.shippingTotalDecimal != null && Number.isFinite(Number(cart.shippingTotalDecimal)) ? Number(cart.shippingTotalDecimal) : null,
             shippingFee: cart.shippingFee != null && Number.isFinite(Number(cart.shippingFee)) ? Number(cart.shippingFee) : null,
             shippingFree: cart.shippingFree === true,
+            shippingMethodFree: cart.shippingMethodFree,
             shippingUnavailable: cart.shippingUnavailable === true,
             shippingLimitReasons: cmTruncate(cart.shippingLimitReasons || '', 300),
             shippingAdditionalText: cmTruncate(cart.shippingAdditionalText || '', 300),
@@ -1978,6 +2076,7 @@
                   listPrice: Number(li.listPrice) || 0,
                   adjustedTotal: Number(li.adjustedTotal) || 0,
                   unitWeightKg: li.unitWeightKg != null && Number.isFinite(Number(li.unitWeightKg)) ? Number(li.unitWeightKg) : null,
+                  qualUnitPrice: li.qualUnitPrice != null && Number.isFinite(Number(li.qualUnitPrice)) ? Number(li.qualUnitPrice) : null,
                   brandCode: String(li.brandCode || ''),
                   selected: li.selected !== false,
                   available: li.available !== false,
@@ -1997,7 +2096,7 @@
     for (const cand of allCandidates || []) {
       const code = String((cand && cand.code) || cand || '').trim().toUpperCase();
       if (!code) continue;
-      if (applyCNFilter && scope !== 'all' && restrict(cand)) {
+      if (applyCNFilter && scope !== 'all' && !cmCandidateRegionExempt(cand) && restrict(cand)) {
         skipped.push(code);
         continue;
       }
@@ -2018,7 +2117,9 @@
       else if (cmProbeFresh(p, now, ttlMs)) reuse.push(code);
       else expired.push(code);
     }
-    return { reuse, missing, expired };
+    const wantSet = new Set((candidateCodes || []).map((x) => String(x || '').trim().toUpperCase()).filter(Boolean));
+    const extra = Object.keys(probes).filter((k) => !wantSet.has(String(k).trim().toUpperCase()));
+    return { reuse, missing, expired, extra };
   }
   function cmMatchesBaseline(entry, current) {
     if (!entry || !current) return false;
@@ -2035,7 +2136,7 @@
       catalogSources: catalogSources || { offers: 0, beeherb: 0, bundled: false },
     };
   }
-  function cmBuildEntry({ scope, country, currencyCode, currencySymbol, baseCart, catalog, probes, originalCode, now, metas, fxRates }) {
+  function cmBuildEntry({ scope, country, currencyCode, currencySymbol, baseCart, catalog, probes, originalCode, now, metas, fxRates, partial, canceledNote }) {
     const fingerprint = cmCartFingerprint(baseCart && baseCart.lineItems);
     const prunedProbes = {};
     for (const p of probes || []) {
@@ -2061,6 +2162,9 @@
       currencySymbol: String(currencySymbol || ''),
       fingerprint,
       originalCode: originalCode ? String(originalCode).trim().toUpperCase() : null,
+      partial: !!partial,
+      canceledNote: partial ? cmTruncate(canceledNote || '', 260) : '',
+      regionRuleVersion: REGION_FILTER_RULE_VERSION,
       baseCart: cmPruneBaseCart(baseCart),
       catalog: cmPruneCatalog(catalog || {}),
       probes: prunedProbes,
@@ -2177,21 +2281,59 @@
     return opt.scope === 'all' || (opt.scope !== 'cn' && opt.testAllCodes) ? 'all' : 'cn';
   }
 
+  function cmUniqueCodes(list) {
+    const out = [];
+    const seen = new Set();
+    for (const raw of list || []) {
+      const c = String(raw || '').trim().toUpperCase();
+      if (!c || seen.has(c)) continue;
+      seen.add(c);
+      out.push(c);
+    }
+    return out;
+  }
+
   function restoreCachedEntryToOptimizer(entry, meta = {}) {
     const opt = state.optimizer;
+    const scope = entry.scope === 'all' ? 'all' : 'cn';
+    // 目标候选白名单：优先用调用方当前实时计算的候选码，否则用缓存记录的该范围候选目录
+    const baseCodes = (entry.catalog && Array.isArray(entry.catalog.codes) && entry.catalog.codes.length)
+      ? entry.catalog.codes
+      : Object.keys(entry.probes || {});
+    const targetCodes = cmUniqueCodes(Array.isArray(meta.candidateCodes) && meta.candidateCodes.length ? meta.candidateCodes : baseCodes);
+    const targetSet = new Set(targetCodes);
+    const prunedByCode = {};
+    for (const [k, p] of Object.entries(entry.probes || {})) {
+      if (!p || typeof p !== 'object') continue;
+      const code = String(p.code || k).trim().toUpperCase();
+      if (targetSet.has(code)) prunedByCode[code] = p;
+    }
     opt.baseline = entry.baseCart;
     opt.initialCart = opt.initialCart || entry.baseCart;
-    opt.originalCode = entry.originalCode || null;
-    opt.probes = Object.values(entry.probes || {});
-    opt.codes = (entry.catalog && entry.catalog.codes || []).slice();
-    opt.skippedCodes = (entry.catalog && entry.catalog.skippedCodes || []).slice();
-    opt.fullCatalogCount = entry.catalog ? Number(entry.catalog.fullCatalogCount) || opt.codes.length : opt.codes.length;
-    opt.catalogSources = entry.catalog ? entry.catalog.catalogSources : opt.catalogSources;
+    opt.originalCode = originalCodeOverride(meta.originalCode, entry.originalCode);
+    opt.probes = targetCodes.map((c) => prunedByCode[c]).filter(Boolean);
+    opt.codes = targetCodes.slice();
+    opt.skippedCodes = Array.isArray(meta.skippedCodes)
+      ? cmUniqueCodes(meta.skippedCodes)
+      : cmUniqueCodes((entry.catalog && entry.catalog.skippedCodes) || []);
+    const hasFullMeta = meta.fullCatalogCount != null && Number.isFinite(Number(meta.fullCatalogCount));
+    opt.fullCatalogCount = hasFullMeta
+      ? Number(meta.fullCatalogCount)
+      : (entry.catalog && Number(entry.catalog.fullCatalogCount) ? Number(entry.catalog.fullCatalogCount) : opt.codes.length + opt.skippedCodes.length);
+    opt.catalogSources = (meta.catalogSources || (entry.catalog && entry.catalog.catalogSources)) || opt.catalogSources;
     opt.fxRates = Object.assign({}, opt.fxRates || {}, entry.fxRates || {});
-    opt.catalogMetas = Object.assign({}, entry.metas || {}, opt.catalogMetas || {});
-    // 注意缓存的 metas 才是该批实测时的口径；合并后让缓存口径优先
-    for (const [k, v] of Object.entries(entry.metas || {})) opt.catalogMetas[k] = v;
+    const candidateMetas = meta.candidateMetas && typeof meta.candidateMetas === 'object' ? meta.candidateMetas : {};
+    opt.catalogMetas = Object.assign({}, opt.catalogMetas || {}, candidateMetas, entry.metas || {});
     opt.probedAt = entry.savedAt;
+    // 按「目标候选是否全部有实测探针」判定完整性（自愈合：补测齐全后旧 partial 标记自动消失）
+    const missingTargetCount = targetCodes.filter((c) => !prunedByCode[c]).length;
+    const isPartial = !!entry.partial || missingTargetCount > 0;
+    opt.partial = isPartial;
+    opt.dirty = isPartial;
+    opt.modelScope = scope;
+    opt.canceledNote = isPartial
+      ? (entry.canceledNote || meta.canceledNote || `部分结果：当前仅覆盖 ${targetCodes.length - missingTargetCount}/${targetCodes.length} 个当前范围候选码。可点「智能匹配」补测缺失候选码后再应用方案。`)
+      : '';
     opt.cacheInfo = {
       hit: true,
       offline: !!meta.offline,
@@ -2199,18 +2341,22 @@
       savedAt: entry.savedAt,
       ageMin: Math.max(0, Math.round((Date.now() - entry.savedAt) / 60000)),
       probeCount: opt.probes.length,
+      targetCount: targetCodes.length,
+      partial: isPartial,
       partialReuse: Number(meta.reusedCount) || 0,
       ttlMin: CACHE_TTL_CHOICES.includes(Number(opt.cacheTtlMin)) ? Number(opt.cacheTtlMin) : DEFAULT_CACHE_TTL_MIN,
     };
-    opt.dirty = false;
     opt.testedSig = state.lastScrapeSig;
-    opt.partial = !!meta.partial;
-    opt.canceledNote = '';
     opt.error = null;
     return recomputeOptimization().then(() => {
+      opt.modelScope = scope;
       opt.status = opt.error ? 'error' : (opt.plan ? 'done' : 'idle');
       return opt.plan;
     });
+  }
+  function originalCodeOverride(metaVal, entryVal) {
+    if (metaVal !== undefined) return metaVal || null;
+    return entryVal ? String(entryVal).trim().toUpperCase() : null;
   }
 
   let offlineReplaySeq = 0;
@@ -2239,16 +2385,30 @@
     opt.lastOfflineKey = key;
     const entry = store[key];
     const fresh = cmEntryFresh(entry, now, ttlMs)
+      && String(entry.scope || scope) === scope
       && Object.keys(entry.probes || {}).length > 0
       && cmMatchesBaseline(entry, curCart);
     if (!fresh) {
-      const prevPlanScope = opt.cacheInfo && opt.cacheInfo.scope;
+      const prevModelScope = opt.modelScope || (opt.cacheInfo && opt.cacheInfo.scope) || null;
       opt.cacheInfo = { hit: false, scope, checkedAt: now, ttlMin, hasEntry: !!entry };
-      if (opt.baseline && opt.probes.length) {
-        opt.dirty = prevPlanScope && prevPlanScope !== scope ? true : (cmCartFingerprint(opt.baseline.lineItems) !== fingerprint);
+      if (prevModelScope && prevModelScope !== scope) {
+        // 新范围无新鲜缓存：不混显上一范围的探针/模型/方案
+        opt.model = null;
+        opt.plan = null;
+        opt.single = null;
+        opt.modelScope = null;
+        opt.probes = [];
+        opt.baseline = null;
+        opt.codes = [];
+        opt.dirty = false;
+        opt.partial = false;
+        opt.canceledNote = '';
+      } else if (opt.baseline && opt.probes.length) {
+        opt.dirty = cmCartFingerprint(opt.baseline.lineItems) !== fingerprint;
       } else {
         opt.status = 'idle';
         opt.plan = null;
+        opt.model = null;
       }
       if (state.mounted) renderUI();
       return false;
@@ -2260,6 +2420,35 @@
     opt.lastScrapeAtCache = state.lastScrapeSig;
     if (state.mounted) renderUI();
     return true;
+  }
+
+  function applyScopeSelection(nextScope) {
+    const opt = state.optimizer;
+    if (opt.status === 'running') return Promise.resolve(false);
+    const scope = nextScope === 'all' ? 'all' : 'cn';
+    const prevScope = currentOptScope();
+    opt.scope = scope;
+    opt.testAllCodes = scope === 'all';
+    if (prevScope !== scope || (opt.modelScope && opt.modelScope !== scope)) {
+      // 先同步隔离旧范围结果，再异步尝试新范围缓存回放
+      opt.model = null;
+      opt.plan = null;
+      opt.single = null;
+      opt.modelScope = null;
+      opt.probes = [];
+      opt.baseline = null;
+      opt.codes = [];
+      opt.skippedCodes = [];
+      opt.dirty = false;
+      opt.partial = false;
+      opt.canceledNote = '';
+      opt.cacheInfo = { hit: false, scope, checkedAt: Date.now(), hasEntry: false };
+    }
+    opt.notice = `已切换实测范围为「${scope === 'all' ? '全区全部' : '中国区相关'}」（不会自动实测）；正在尝试回放该范围的未过期缓存…`;
+    return tryOfflineCacheReplay(true).catch(() => false).then(() => {
+      if (state.mounted) renderUI();
+      return currentOptScope() === scope;
+    });
   }
 
   function cancelProbeRun() {
@@ -2324,6 +2513,21 @@
     let selectedCandidates = [];
     let skippedCodes = [];
     let fullCatalogCount = 0;
+    let candidateCodes = [];
+    let candidateMetas = {};
+    const buildCandidateMetas = (list) => {
+      const out = {};
+      for (const cand of list || []) {
+        const m = (state.optimizer.catalogMetas && state.optimizer.catalogMetas[cand.code]) || {};
+        out[cand.code] = {
+          title: cand.title || m.title || '',
+          desc: cand.desc || m.desc || '',
+          note: cand.note || m.note || '',
+          label: cand.label || m.label || '',
+        };
+      }
+      return out;
+    };
     const sig = state.lastScrapeSig;
 
     opt.restoreFailed = false;
@@ -2386,13 +2590,15 @@
           : null;
         const allCandidates = collectCandidateCodes([initialCart]);
         for (const cc of state.customCodes || []) {
-          if (!allCandidates.some((c) => c.code === cc)) allCandidates.push({ code: cc, title: '', desc: '', label: cc });
+          if (!allCandidates.some((c) => c.code === cc)) allCandidates.push({ code: cc, title: '', desc: '', label: cc, source: 'custom', pinned: true });
         }
         const country = String((initialCart && initialCart.country) || (state.pageCtx && state.pageCtx.country) || '').toUpperCase();
         const scoped = cmSelectCandidates(allCandidates, scope, country, (c) => isRegionRestrictedForCN(c));
         let candidates = scoped.candidates;
         skippedCodes = scoped.skipped.slice();
         fullCatalogCount = allCandidates.length;
+        candidateCodes = candidates.map((c) => c.code);
+        candidateMetas = buildCandidateMetas(candidates);
 
         // 全缓存新鲜快捷路径：在 pendingMarker 恢复与 removeCoupon 之前检查；命中则 0 次改码请求、不写 marker 直接本地重算
         if (!forceProbe && initialCart && Array.isArray(initialCart.lineItems) && initialCart.lineItems.length) {
@@ -2407,10 +2613,17 @@
               opt.cacheKey = preKey;
               opt.initialCart = initialCart;
               opt.originalCode = originalCode || preEntry.originalCode || null;
-              await restoreCachedEntryToOptimizer(preEntry, { offline: true, reusedCount: preDiff.reuse.length });
-              opt.originalCode = originalCode || preEntry.originalCode || null;
-              opt.cacheInfo.reuseCount = preDiff.reuse.length;
-              opt.notice = `命中未过期缓存：复用 ${preDiff.reuse.length} 个码，未发起任何试码请求。`;
+              await restoreCachedEntryToOptimizer(preEntry, {
+                offline: true,
+                reusedCount: preDiff.reuse.length,
+                candidateCodes,
+                skippedCodes,
+                fullCatalogCount,
+                candidateMetas,
+                originalCode: originalCode || preEntry.originalCode || null,
+              });
+              opt.cacheInfo.reuseCount = opt.probes.length;
+              opt.notice = `命中未过期缓存：复用 ${opt.probes.length} 个当前范围候选码，未发起任何试码请求。`;
               offlineShortcutDone = true;
               completed = true;
               return completed;
@@ -2449,13 +2662,15 @@
 
         for (const cand of collectCandidateCodes([baseCart])) {
           if (candidates.some((c) => c.code === cand.code) || skippedCodes.includes(cand.code)) continue;
-          if (country === 'CN' && scope !== 'all' && isRegionRestrictedForCN(cand)) {
+          if (country === 'CN' && scope !== 'all' && cmShouldSkipCandidateForCN(cand)) {
             skippedCodes.push(cand.code);
           } else {
             candidates.push(cand);
           }
         }
         selectedCandidates = candidates;
+        candidateCodes = candidates.map((c) => c.code);
+        candidateMetas = buildCandidateMetas(candidates);
         fullCatalogCount = candidates.length + skippedCodes.length;
         opt.fullCatalogCount = fullCatalogCount;
         opt.skippedCodes = skippedCodes;
@@ -2472,7 +2687,6 @@
         const store = await loadProbeCacheStore();
         const cachedEntry = store[cacheKey];
         const now = Date.now();
-        const candidateCodes = candidates.map((c) => c.code);
         const diff = (!forceProbe && cachedEntry && cmMatchesBaseline(cachedEntry, baseCart))
           ? cmDiffProbes(cachedEntry, candidateCodes, now, ttlMs)
           : { reuse: [], missing: candidateCodes.slice(), expired: [] };
@@ -2526,10 +2740,6 @@
           };
           const pList = Object.values(probesByCode);
           calibrateFxFromProbe(probesByCode[code], candidates);
-          if (r && r.cart) {
-            if (r.cart.autoPromoCode) rememberAutoPromo(r.cart.autoPromoCode);
-            if (r.cart.promoProgressBar) rememberAutoPromo({ code: r.cart.promoProgressBar.code, message: r.cart.promoProgressBar.tooltip || r.cart.promoProgressBar.message });
-          }
           opt.probes = pList;
           opt.progress = { done: i + 1, total: toProbeCodes.length, code: `${code} · 缓存复用 ${reuseCount} / 新测 ${i + 1}（共需 ${toProbeCodes.length}）` };
           renderOptimizerProgress();
@@ -2615,6 +2825,8 @@
         if (opt.baseline && opt.probes.length > 0 && Object.keys(probesByCode).length > 0) {
           const fingerprint = cmCartFingerprint(opt.baseline.lineItems);
           const cacheKey = opt.cacheKey || cmBuildCacheKey({ scope, country: opt.baseline.country || '', currencyCode: opt.baseline.currencyCode || state.currencyCode, fingerprint });
+          const completeCoverage = candidateCodes.length > 0
+            && candidateCodes.every((code) => Object.prototype.hasOwnProperty.call(probesByCode, code));
           const entry = cmBuildEntry({
             scope,
             country: cmCartCountry(opt.baseline),
@@ -2630,8 +2842,10 @@
             probes: opt.probes,
             originalCode,
             now: Date.now(),
-            metas: opt.catalogMetas || {},
+            metas: Object.assign({}, candidateMetas, opt.catalogMetas || {}),
             fxRates: opt.fxRates || {},
+            partial: !completeCoverage,
+            canceledNote: !completeCoverage ? (opt.canceledNote || '部分结果：本次实测未覆盖全部当前范围候选码。') : '',
           });
           await persistProbeCacheEntry(cacheKey, entry);
           opt.cacheInfo = {
@@ -2649,7 +2863,8 @@
       }
 
       if (isCanceledRun) {
-        // 取消路径：缓存已写入，不自动跑重型求解，立即释放界面与主线程（plan/model 保留原有一致对）
+        // 取消路径：部分 probes 已替换 opt.probes，旧 plan/model 必须标过期禁用应用，避免部分探针配旧方案混用
+        opt.dirty = true;
         opt.status = opt.error && !opt.plan ? 'error' : 'done';
         if (state.mounted) renderUI();
         return true;
@@ -2658,6 +2873,13 @@
       if (opt.baseline && opt.probes.length) {
         try {
           await recomputeOptimization();
+          opt.modelScope = scope;
+          const missingAfter = candidateCodes.filter((code) => !opt.probes.some((p) => p.code === code));
+          if (!missingAfter.length && !opt.cancelRequested) {
+            opt.partial = false;
+            opt.canceledNote = '';
+            opt.dirty = false;
+          }
         } catch {}
       }
       opt.status = opt.error && !opt.plan ? 'error' : (opt.plan ? 'done' : 'idle');
@@ -6265,8 +6487,8 @@ input {
     const scopeSelect = `
       <label class="cm-opt-note" style="display:block;margin:4px 0;">实测范围：
         <select data-field="optScope" data-focus-key="optScope" style="padding:3px 6px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;" ${opt.status === 'running' ? 'disabled' : ''}>
-          <option value="cn" ${scope === 'cn' ? 'selected' : ''}>中国区相关优惠码（约 30 个）</option>
-          <option value="all" ${scope === 'all' ? 'selected' : ''}>全区全部优惠码（约 60 个）</option>
+          <option value="cn" ${scope === 'cn' ? 'selected' : ''}>中国区相关优惠码（排除明确海外专属）</option>
+          <option value="all" ${scope === 'all' ? 'selected' : ''}>全区全部优惠码（含海外专属码）</option>
         </select>
       </label>`;
     const ttlSelect = `
@@ -6336,19 +6558,21 @@ input {
           const title = `${p.code}：${net <= 0.005 && p.codeFreeShip ? '实测可触发免邮（商品小计无额外减免）' : `相对无券基线商品增量净省 ${formatMoney(net)}`}${tierText(p)}${p.summary ? `\n${p.summary}` : ''}`;
           return `<span class="cm-code-chip cm-code-ok" title="${esc(title)}">${esc(p.code)} <b>${chipVal}</b></span>`;
         }).join('');
-        const invalidChips = (model.invalid || []).slice(0, 80).map((p) => {
+        const invalidCount = (model.invalid || []).length;
+        const invalidChips = (model.invalid || []).slice(0, 200).map((p) => {
           const title = `${p.code}：${p.reason || '不可用'}`;
           return `<span class="cm-code-chip cm-code-no" title="${esc(title)}">${esc(p.code)}</span>`;
         }).join('');
         const src = opt.catalogSources || { offers: 0, beeherb: 0 };
-        const tested = model.profiles.length + (model.invalid || []).length;
+        const tested = model.profiles.length + invalidCount;
         const skipped = opt.skippedCodes || [];
-        const skipNote = skipped.length > 0 ? `；另有 ${skipped.length} 个码按地区说明仅限其它国家/地区（选「全区全部」可测）` : '';
-        const srcNote = `优惠码来源：iHerb 活动页 ${src.offers || 0} 个 + beeherb.ru ${src.beeherb || 0} 个${src.bundled ? '（内置快照）' : ''}；本次统计 ${tested} 个码`;
+        const skipNote = scope !== 'all' && skipped.length > 0 ? `；另有 ${skipped.length} 个明确海外/非中国地区码已预跳过（选「全区全部」可测）` : '';
+        const srcNote = `优惠码来源：iHerb 活动页 ${src.offers || 0} 个 + beeherb.ru ${src.beeherb || 0} 个${src.bundled ? '（内置快照）' : ''}。绿色＝当前车实测有新增减免；灰色＝当前车不可用，不计入可用数、不进方案。`;
         body += `
-          <p class="cm-opt-summary">当前方案基于 ${tested} 个优惠码探针：<strong>${model.profiles.length}</strong> 个实测可用，${(model.invalid || []).length} 个不可用（悬停查看原因）${esc(skipNote)}</p>
+          <p class="cm-opt-summary">当前范围（${scope === 'all' ? '全区全部' : '中国区相关'}）已实测 <strong>${tested}</strong> 个候选码：<strong>${model.profiles.length}</strong> 个实测可用（绿标），${invalidCount} 个当前车不可用（灰标）${esc(skipNote)}</p>
           <p class="cm-opt-note">${esc(srcNote)}</p>
-          <div class="cm-code-chips">${validChips || '<span class="cm-opt-note">暂无可用优惠码</span>'}${invalidChips}</div>`;
+          <div class="cm-code-chips">${validChips || '<span class="cm-opt-note">暂无可用优惠码</span>'}</div>
+          ${invalidCount ? `<details style="margin-top:6px;"><summary class="cm-opt-note" style="cursor:pointer;">展开查看 ${invalidCount} 个当前车不可用码（灰标，仅作对照）</summary><div class="cm-code-chips" style="margin-top:6px;">${invalidChips}</div></details>` : ''}`;
       } else if (opt.status !== 'idle') {
         body += '<p class="cm-opt-note">尚未实测优惠码。选择范围后点击「智能匹配」（有缓存先复用）或「强制重测」。</p>';
       }
@@ -6467,7 +6691,7 @@ input {
         <ul class="cm-cart-items">${rows}</ul>
         <div class="cm-breakdown">${breakdown.join('')}</div>
         ${limitBlocked ? '<p class="cm-warning">⚠ 此单超出承运商重量/金额上限，无法正常发货，请勿按此应用。</p>' : ''}
-        <button class="cm-apply-btn" data-action="apply" data-cart-idx="${idx}" ${busy || opt.dirty || notBetter || limitBlocked ? 'disabled' : ''}>${btnLabel}</button>
+        <button class="cm-apply-btn" data-action="apply" data-cart-idx="${idx}" ${busy || opt.dirty || opt.partial || notBetter || limitBlocked ? 'disabled' : ''}>${btnLabel}</button>
         ${isError ? `<p class="cm-warning">⚠ ${esc(applying.error)}</p>` : ''}
       </div>`;
   }
@@ -6541,7 +6765,8 @@ input {
           ${shipLimitNote ? `<p class="cm-opt-note">${esc(shipLimitNote)}</p>` : ''}
         </div>
         ${warningHtml}
-        ${opt.dirty ? '<p class="cm-warning" style="color:#b91c1c;font-weight:600;">⚠ 方案已过期标灰：购物车商品价格/数量或实测范围已变化，不可直接应用。请点击「智能匹配」或「强制重测」更新方案。</p>' : ''}
+        ${opt.partial ? '<p class="cm-warning" style="color:#b45309;font-weight:600;">⚠ 当前为部分实测结果（未覆盖所选范围全部候选码），仅供参考且已禁用直接应用；请点「智能匹配」补测剩余候选码。</p>' : ''}
+        ${opt.dirty && !opt.partial ? '<p class="cm-warning" style="color:#b91c1c;font-weight:600;">⚠ 方案已过期标灰：购物车商品价格/数量或实测范围已变化，不可直接应用。请点击「智能匹配」或「强制重测」更新方案。</p>' : ''}
         <div class="cm-carts" style="${opt.dirty ? 'opacity:0.5;filter:grayscale(0.85);' : ''}">${cards}</div>
       </section>`;
   }
@@ -6838,10 +7063,7 @@ input {
       // select 一次选择只响应 change（原 input+change 双绑会触发两次并发跨桥回放）
       if (e.type !== 'change') return;
       const v = String(t.value || '').trim();
-      opt.scope = v === 'all' ? 'all' : 'cn';
-      opt.testAllCodes = opt.scope === 'all';
-      opt.notice = `已切换实测范围为「${opt.scope === 'all' ? '全区全部' : '中国区相关'}」（不会自动实测）；正在尝试回放该范围的未过期缓存…`;
-      tryOfflineCacheReplay(true).catch(() => {});
+      applyScopeSelection(v);
       return;
     }
     if (field === 'optCacheTtl') {
@@ -7058,12 +7280,16 @@ input {
       }
       if (msg && msg.type === 'set-opt-scope') {
         const nextScope = msg.scope === 'all' ? 'all' : 'cn';
-        state.optimizer.scope = nextScope;
-        state.optimizer.testAllCodes = nextScope === 'all';
-        if (state.mounted && state.rootEl && state.optimizer.status !== 'running') {
-          const sel = state.rootEl.querySelector('select[data-field="optScope"]');
-          if (sel && sel.value !== nextScope) sel.value = nextScope;
+        if (state.optimizer.status === 'running') {
+          sendResponse({ ok: false, type: 'set-opt-scope', running: true, scope: currentOptScope(), error: '实测进行中不可切换范围，请先取消或等待完成。' });
+          return true;
         }
+        applyScopeSelection(nextScope).then(() => {
+          if (state.mounted && state.rootEl) {
+            const sel = state.rootEl.querySelector('select[data-field="optScope"]');
+            if (sel && sel.value !== nextScope) sel.value = nextScope;
+          }
+        });
         sendResponse({ ok: true, type: 'set-opt-scope', scope: nextScope });
         return true;
       }
@@ -7221,6 +7447,14 @@ input {
       parseMaxUsesFromText,
       parseFirstOrderOnly,
       isRegionRestrictedForCN,
+      cmShouldSkipCandidateForCN,
+      cmCandidateRegionExempt,
+      restoreCachedEntryToOptimizer,
+      applyScopeSelection,
+      parseBeeherbHtml,
+      applySplit,
+      CACHE_SCHEMA_VERSION,
+      REGION_FILTER_RULE_VERSION,
       getState: () => state,
     };
   } catch {}
